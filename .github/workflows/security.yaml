@@ -8,11 +8,13 @@ on:
       - '**.go'
       - 'go.mod'
       - 'go.sum'
+      - '.github/workflows/security.yaml'
   pull_request:
     paths:
       - '**.go'
       - 'go.mod'
       - 'go.sum'
+      - '.github/workflows/security.yaml'
   schedule:
     # Run weekly on Monday at 9:00 UTC
     - cron: '0 9 * * 1'
@@ -31,7 +33,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26'
+          go-version: '1.26.12'
           cache: true
 
       - name: Install govulncheck
