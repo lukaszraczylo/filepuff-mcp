@@ -8,11 +8,13 @@ on:
       - '**.go'
       - 'go.mod'
       - 'go.sum'
+      - '.github/workflows/security.yaml'
   pull_request:
     paths:
       - '**.go'
       - 'go.mod'
       - 'go.sum'
+      - '.github/workflows/security.yaml'
   schedule:
     # Run weekly on Monday at 9:00 UTC
     - cron: '0 9 * * 1'
