@@ -9,7 +9,10 @@ import (
 
 	"github.com/lukaszraczylo/mcp-filepuff/internal/config"
 	"github.com/lukaszraczylo/mcp-filepuff/internal/server"
+	telemetry "github.com/lukaszraczylo/oss-telemetry"
 )
+
+var version = "dev"
 
 func main() {
 	// Parse command line flags
@@ -19,6 +22,8 @@ func main() {
 		logFile       = flag.String("log-file", "", "Log file path (default: stderr)")
 	)
 	flag.Parse()
+
+	telemetry.Send("mcp-filepuff", version)
 
 	// Set up logging
 	logger := setupLogger(*logLevel, *logFile)

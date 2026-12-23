@@ -848,6 +848,12 @@ Use the `ping` tool to verify the server is running correctly:
 
 Expected response: `"pong"`
 
+## Telemetry
+
+On startup mcp-filepuff sends one anonymous adoption ping: project name, version and timestamp. It runs in the background with a 2-second timeout and cannot block startup. It never writes to stdout, so the MCP protocol channel stays clean.
+
+To opt out, set `DO_NOT_TRACK=1`, `OSS_TELEMETRY_DISABLED=1` or `MCP_FILEPUFF_DISABLE_TELEMETRY=1`. See [oss-telemetry](https://github.com/lukaszraczylo/oss-telemetry#disabling-telemetry) for the wire format and source.
+
 ## License
 
 MIT License
