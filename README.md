@@ -188,6 +188,8 @@ Precedence, highest first: CLI flags, environment variables, config file, defaul
    - `MCP_FOLLOW_SYMLINKS`: Set to "false" or "0" to stop following symbolic links (default on)
    - `MCP_RESPECT_GITIGNORE`: Set to "false" or "0" to stop respecting .gitignore files (default on)
    - `MCP_ALLOW_WORKTREES`: Set to "false" or "0" to reject paths outside the workspace root, including git worktrees (default on)
+   - `MCP_FORMATTERS`: JSON object that maps a language name to a formatter command, for example `{"go":"gofmt","typescript":"prettier --stdin-filepath {file}"}`. See [Formatters](#formatters). Default: none
+   - `MCP_FORMATTER_TIMEOUT`: Formatter timeout as a Go duration (default "5s"). An unparseable or non-positive value is ignored.
 
    The boolean variables can only switch a feature off. Any other value leaves the default.
 
@@ -207,7 +209,22 @@ Precedence, highest first: CLI flags, environment variables, config file, defaul
      "resource_link_threshold_bytes": 65536
    }
    ```
-   Durations in the file are integer nanoseconds. Sizes are bytes. `max_file_size`, `max_parse_size` and `max_edit_size` are capped at 100 MB and `max_search_results` at 100000. `workspace_root` in the file is ignored. The file is untrusted input: it can set `allow_worktrees` and `follow_symlinks` to `false` but never to `true`. The `formatters` key is accepted but has no effect.
+   Durations in the file are integer nanoseconds. Sizes are bytes. `max_file_size`, `max_parse_size` and `max_edit_size` are capped at 100 MB and `max_search_results` at 100000. `workspace_root` in the file is ignored. The file is untrusted input: it can set `allow_worktrees` and `follow_symlinks` to `false` but never to `true`. A `formatters` key in the file is ignored with a warning, because formatters run commands. Use `MCP_FORMATTERS`.
+
+#### Formatters
+
+`edit_apply` can run a formatter on the new content. Set `MCP_FORMATTERS` in the server environment (not in `.mcp-filepuff.json`, which is untrusted):
+
+```sh
+MCP_FORMATTERS='{"go":"gofmt","python":"black -q -"}'
+```
+
+- Keys are language names such as `go`, `typescript`, `python`. An unknown language or an empty command is skipped with a warning. Invalid JSON disables all formatters.
+- The command is split on whitespace and run without a shell. The token `{file}` in an argument becomes the absolute target path.
+- The formatter reads the new file content on stdin and writes the formatted content to stdout. It runs in the workspace root and stops after `MCP_FORMATTER_TIMEOUT`.
+- It applies to every operation, including `create`, before syntax validation. The diff shows the formatted content.
+- If the formatter fails, times out or prints nothing, the unformatted content is written. The response adds a `warning:` line with the first line of stderr. Success adds `formatted: true`.
+- Pass `format=false` to `edit_apply` to skip the formatter for one call.
 
 #### Relative paths
 

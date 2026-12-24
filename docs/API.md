@@ -268,6 +268,7 @@ Apply an edit to a file, or create a new file. Uses AST-aware editing for code f
 | `selector_text` | `string` | No | Exact text to match (text mode). |
 | `selector_pattern` | `string` | No | Regex pattern to match (text mode). |
 | `expected_hash` | `string` | No | Etag from file_read (at least 8 hex chars, a prefix of the 16-hex hash). If the file differs, the edit aborts with "file changed on disk". |
+| `format` | `boolean` | No | Run the formatter configured with MCP_FORMATTERS on the new content (default true). false skips it |
 | `response` | `string` | No | count (default, "+3 -1" line counts), diff (full unified diff) or none (empty) |
 | `compact_response` | `boolean` | No | Deprecated alias for response=count |
 
@@ -295,6 +296,7 @@ Apply an edit to a file, or create a new file. Uses AST-aware editing for code f
 - A selector that matches several places is an error unless selector_index is set
 - new_content is limited by max_edit_size (default 100 KB) and the target file by max_file_size (default 10 MB)
 - Writes to .git and .mcp-filepuff.json are denied
+- With MCP_FORMATTERS set, the formatter for the file's language runs on the new content before syntax validation. If it fails, the unformatted content is written and the response carries a warning line
 - Preserves file permissions and writes atomically (temporary file, then rename). Files with several hard links, or in a directory that does not allow a temporary file, are written in place. Extended attributes and ACLs can be lost on the atomic path
 - create refuses content that has syntax errors, for files with a known language
 - Paths outside the workspace root are allowed in a sibling git worktree or the main tree (allow_worktrees), never inside a .git directory

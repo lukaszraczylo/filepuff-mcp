@@ -185,6 +185,8 @@ const helpEditApply = "# edit_apply — flags and examples\n\n" +
 	"`replace`, `insert_before`, `insert_after`, `delete` and `create`. `create` writes `new_content` to a new file, creates missing parent directories, " +
 	"fails if the path already exists and needs no selector. For a file with a known language, `create` refuses content that has syntax errors.\n\n" +
 	"Writes are atomic: a temporary file in the target directory, then a rename. Files with several hard links, or in a directory that does not allow a temporary file, are written in place. Extended attributes and ACLs can be lost on the atomic path. Paths in a sibling git worktree or the main tree are writable when `allow_worktrees` is on, but never inside a `.git` directory.\n\n" +
+	"## Formatting\n\n" +
+	"When the operator sets `MCP_FORMATTERS`, the formatter for the file's language runs on the new content of every operation, including `create`, before syntax validation and before the diff is built. Pass `format=false` to skip it. If the formatter fails or times out, the unformatted content is written and the response adds a `warning:` line. A successful run adds `formatted: true`.\n\n" +
 	"## Guards\n\n" +
 	"- `expected_hash`: etag from `file_read` (at least 8 hex chars). If the file differs, the edit aborts with `file changed on disk`.\n" +
 	"- Writes to `.git` and `.mcp-filepuff.json` are denied.\n" +
