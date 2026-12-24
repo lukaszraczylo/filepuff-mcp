@@ -279,7 +279,7 @@ func (s *Server) runASTQueryWalk(ctx context.Context, p *astQueryParams, exts []
 			continue
 		}
 		parsed, parseErr := s.parser.Parse(ctx, f.path, content)
-		if parseErr != nil {
+		if parseErr != nil || parsed == nil || parsed.Tree == nil {
 			res.failed++
 			continue
 		}
@@ -365,7 +365,8 @@ func (s *Server) handleASTQuery(ctx context.Context, request mcp.CallToolRequest
 
 	lang := protocol.ParseLanguage(p.language)
 	exts := languageToExtensions(p.language)
-	if len(exts) == 0 {
+	// JSON and YAML parse without a tree-sitter tree, so there is nothing to match against.
+	if len(exts) == 0 || lang == protocol.LangJSON || lang == protocol.LangYAML {
 		return mcp.NewToolResultError(fmt.Sprintf("unsupported language: %s (supported: go, typescript, javascript, python, c, cpp, html, vue, elixir, rust)", p.language)), nil
 	}
 	if _, err := query.ParsePattern(p.pattern); err != nil {

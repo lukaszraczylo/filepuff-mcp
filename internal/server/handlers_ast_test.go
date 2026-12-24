@@ -223,3 +223,20 @@ func TestASTQueryResultPathsRelativeToRoot(t *testing.T) {
 		t.Errorf("want b.go in results, got %q", text)
 	}
 }
+
+func TestASTQueryDataLanguagesRejected(t *testing.T) {
+	srv, dir := newFeaturesServer(t)
+	for name, body := range map[string]string{"c.json": `{"a": 1}`, "c.yaml": "a: 1\n"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, lang := range []string{"json", "yaml"} {
+		t.Run(lang, func(t *testing.T) {
+			text, isErr := runAST(t, srv, map[string]interface{}{"pattern": "$X", "language": lang, "paths": []interface{}{dir}})
+			if !isErr || !strings.Contains(text, "unsupported language") {
+				t.Errorf("want unsupported-language tool error, got isErr=%v %q", isErr, text)
+			}
+		})
+	}
+}
