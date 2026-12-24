@@ -48,3 +48,25 @@ func TestDetectLanguage(t *testing.T) {
 		})
 	}
 }
+
+func TestLanguageTableConsistency(t *testing.T) {
+	for _, lang := range []Language{LangGo, LangTypeScript, LangJavaScript, LangPython, LangC, LangCpp, LangHTML, LangVue, LangJSON, LangYAML, LangElixir, LangRust} {
+		exts := LanguageExtensions(lang)
+		if len(exts) == 0 {
+			t.Fatalf("%s has no extensions", lang)
+		}
+		for _, ext := range exts {
+			if got := DetectLanguage("f" + ext); got != lang {
+				t.Errorf("DetectLanguage(f%s) = %s, want %s", ext, got, lang)
+			}
+		}
+	}
+	if got := DetectLanguage("MAIN.GO"); got != LangGo {
+		t.Errorf("DetectLanguage is case-sensitive: got %s", got)
+	}
+	for in, want := range map[string]Language{"c++": LangCpp, "TypeScript": LangTypeScript, "js": LangJavaScript, "go": LangGo, "cobol": LangUnknown} {
+		if got := ParseLanguage(in); got != want {
+			t.Errorf("ParseLanguage(%q) = %s, want %s", in, got, want)
+		}
+	}
+}

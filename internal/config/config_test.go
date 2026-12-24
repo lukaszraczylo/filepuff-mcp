@@ -642,3 +642,36 @@ func containsHelper(s, substr string) bool {
 	}
 	return false
 }
+
+func TestResolvePathJoinsWorkspaceRoot(t *testing.T) {
+	root := t.TempDir()
+	cfg := &Config{WorkspaceRoot: root}
+
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "relative", in: "sub/a.go", want: filepath.Join(root, "sub", "a.go")},
+		{name: "dot", in: ".", want: root},
+		{name: "absolute", in: "/etc/passwd", want: "/etc/passwd"},
+		{name: "parent escape stays visible", in: "../x", want: filepath.Join(filepath.Dir(root), "x")},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := cfg.ResolvePath(tt.in); got != tt.want {
+				t.Fatalf("ResolvePath(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+
+	if err := os.WriteFile(filepath.Join(root, "a.go"), []byte("package a\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.IsPathAllowed("a.go") {
+		t.Fatal("relative path inside workspace root must be allowed regardless of process cwd")
+	}
+	if cfg.IsPathAllowed("../outside.go") {
+		t.Fatal("relative path escaping the workspace root must be rejected")
+	}
+}
