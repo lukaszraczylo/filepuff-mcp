@@ -3,6 +3,7 @@ package lsp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -26,6 +27,12 @@ const StderrBufferSize = 1024
 // diagnostics (e.g. to explain an init failure). Older bytes are dropped.
 const StderrCaptureMax = 4096
 
+// MaxMessageSize is the largest message body the client accepts.
+const MaxMessageSize = 64 << 20
+
+// maxDiagnosticURIs bounds the per-URI diagnostics cache.
+const maxDiagnosticURIs = 1024
+
 // Client represents an LSP client connection.
 type Client struct {
 	stdin         io.WriteCloser
@@ -42,6 +49,18 @@ type Client struct {
 	stderrMu      sync.Mutex
 	stderrTail    []byte // most recent stderr, capped at StderrCaptureMax (diagnostics)
 	running       bool
+
+	writeMu  sync.Mutex
+	readers  sync.WaitGroup
+	diagMu   sync.Mutex
+	diags    map[string]diagState
+	diagGen  uint64
+	diagWake chan struct{}
+}
+
+type diagState struct {
+	items []Diagnostic
+	gen   uint64
 }
 
 // Request represents a JSON-RPC request.
@@ -58,6 +77,21 @@ type Response struct {
 	JSONRPC string          `json:"jsonrpc"`
 	Result  json.RawMessage `json:"result,omitempty"`
 	ID      int64           `json:"id"`
+}
+
+// envelope decodes any incoming message. ID stays raw because servers may use
+// string ids for their own requests.
+type envelope struct {
+	ID     json.RawMessage `json:"id"`
+	Error  *ResponseError  `json:"error"`
+	Method string          `json:"method"`
+	Params json.RawMessage `json:"params"`
+	Result json.RawMessage `json:"result"`
+}
+
+func (e *envelope) hasID() bool {
+	id := bytes.TrimSpace(e.ID)
+	return len(id) > 0 && !bytes.Equal(id, []byte("null"))
 }
 
 // ResponseError represents a JSON-RPC error.
@@ -114,13 +148,21 @@ func NewClient(cmd *exec.Cmd) (*Client, error) {
 		done:          make(chan struct{}),
 		running:       true,
 		notifications: make(chan *Notification, 100),
+		diags:         make(map[string]diagState),
+		diagWake:      make(chan struct{}),
 	}
 
-	// Start reader goroutine for stdout
-	go c.readLoop()
+	c.readers.Add(2)
+	go func() {
+		defer c.readers.Done()
+		c.readLoop()
+	}()
 
-	// Start stderr drain goroutine to prevent pipe buffer from filling up
-	go c.drainStderr()
+	// Drain stderr so the server never blocks on a full pipe.
+	go func() {
+		defer c.readers.Done()
+		c.drainStderr()
+	}()
 
 	return c, nil
 }
@@ -245,9 +287,9 @@ func (c *Client) Notifications() <-chan *Notification {
 	return c.notifications
 }
 
-// Close shuts down the client and the LSP server.
+// Close shuts down the client and the LSP server. It does not close the
+// Notifications channel; select on Done to detect shutdown.
 func (c *Client) Close() error {
-	var err error
 	c.stopOnce.Do(func() {
 		c.runningMu.Lock()
 		c.running = false
@@ -258,45 +300,48 @@ func (c *Client) Close() error {
 		// Close stdin to signal the server
 		_ = c.stdin.Close()
 
-		// Wait for process to exit with timeout
-		done := make(chan struct{})
+		// Cmd.Wait closes the pipes, so the readers must finish first.
+		readersDone := make(chan struct{})
 		go func() {
-			_ = c.cmd.Wait()
-			close(done)
+			c.readers.Wait()
+			close(readersDone)
 		}()
 
 		select {
-		case <-done:
-			// Clean exit
+		case <-readersDone:
 		case <-time.After(ProcessKillTimeout):
-			// Force kill
 			_ = c.cmd.Process.Kill()
+			select {
+			case <-readersDone:
+			case <-time.After(ProcessKillTimeout):
+			}
 		}
-
-		close(c.notifications)
+		_ = c.cmd.Wait()
 	})
-	return err
+	return nil
 }
 
-// send writes a JSON-RPC message to the server.
+// Done is closed when the client shuts down.
+func (c *Client) Done() <-chan struct{} {
+	return c.done
+}
+
+// send writes one JSON-RPC message to the server as a single write.
 func (c *Client) send(msg interface{}) error {
 	data, err := json.Marshal(msg)
 	if err != nil {
 		return fmt.Errorf("failed to marshal message: %w", err)
 	}
 
-	// Format with Content-Length header
-	header := fmt.Sprintf("Content-Length: %d\r\n\r\n", len(data))
-	_, err = c.stdin.Write([]byte(header))
-	if err != nil {
-		return fmt.Errorf("failed to write header: %w", err)
-	}
+	frame := make([]byte, 0, len(data)+32)
+	frame = append(frame, fmt.Sprintf("Content-Length: %d\r\n\r\n", len(data))...)
+	frame = append(frame, data...)
 
-	_, err = c.stdin.Write(data)
-	if err != nil {
-		return fmt.Errorf("failed to write body: %w", err)
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if _, err := c.stdin.Write(frame); err != nil {
+		return fmt.Errorf("failed to write message: %w", err)
 	}
-
 	return nil
 }
 
@@ -320,60 +365,181 @@ func (c *Client) readLoop() {
 		default:
 		}
 
-		// Read headers
-		contentLength := -1
-		for {
-			line, err := reader.ReadString('\n')
-			if err != nil {
-				return
-			}
-			line = strings.TrimSpace(line)
-			if line == "" {
-				break
-			}
-			if strings.HasPrefix(line, "Content-Length:") {
-				lengthStr := strings.TrimSpace(strings.TrimPrefix(line, "Content-Length:"))
-				contentLength, _ = strconv.Atoi(lengthStr)
-			}
-		}
-
-		if contentLength <= 0 {
-			continue
-		}
-
-		// Read body
-		body := make([]byte, contentLength)
-		_, err := io.ReadFull(reader, body)
+		body, err := readMessage(reader)
 		if err != nil {
 			return
 		}
-
-		// Try to parse as response first
-		var resp Response
-		if err := json.Unmarshal(body, &resp); err == nil && resp.ID != 0 {
-			c.mu.Lock()
-			if ch, ok := c.pending[resp.ID]; ok {
-				// Non-blocking send: the pending channel is buffered(1) and read
-				// exactly once. A misbehaving server that sends a duplicate
-				// response for the same id must not block here while holding c.mu
-				// (which would deadlock all future dispatches).
-				select {
-				case ch <- &resp:
-				default:
-				}
-			}
-			c.mu.Unlock()
+		if len(body) == 0 {
 			continue
 		}
 
-		// Try to parse as notification
-		var notif Notification
-		if err := json.Unmarshal(body, &notif); err == nil && notif.Method != "" {
-			select {
-			case c.notifications <- &notif:
-			default:
-				// Drop notification if channel is full
-			}
+		var env envelope
+		if err := json.Unmarshal(body, &env); err != nil {
+			continue
+		}
+
+		switch {
+		case env.Method != "" && env.hasID():
+			go c.replyToServerRequest(env.ID, env.Method, env.Params)
+		case env.Method != "":
+			c.handleNotification(&Notification{JSONRPC: "2.0", Method: env.Method, Params: env.Params})
+		case env.hasID():
+			c.dispatchResponse(&env)
+		}
+	}
+}
+
+// readMessage reads one Content-Length framed body. A malformed or oversized
+// header is an error because the stream cannot be resynchronised.
+func readMessage(reader *bufio.Reader) ([]byte, error) {
+	contentLength := -1
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return nil, err
+		}
+		line = strings.TrimSpace(line)
+		if line == "" {
+			break
+		}
+		name, value, ok := strings.Cut(line, ":")
+		if !ok || !strings.EqualFold(strings.TrimSpace(name), "content-length") {
+			continue
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(value))
+		if err != nil || n < 0 {
+			return nil, fmt.Errorf("invalid Content-Length %q", value)
+		}
+		if n > MaxMessageSize {
+			return nil, fmt.Errorf("message of %d bytes exceeds the %d byte limit", n, MaxMessageSize)
+		}
+		contentLength = n
+	}
+	if contentLength < 0 {
+		return nil, fmt.Errorf("message without Content-Length")
+	}
+
+	body := make([]byte, contentLength)
+	if _, err := io.ReadFull(reader, body); err != nil {
+		return nil, err
+	}
+	return body, nil
+}
+
+func (c *Client) dispatchResponse(env *envelope) {
+	id, ok := parseRequestID(env.ID)
+	if !ok {
+		return
+	}
+	resp := &Response{JSONRPC: "2.0", ID: id, Result: env.Result, Error: env.Error}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ch, ok := c.pending[id]; ok {
+		// Non-blocking: the channel is buffered(1) and read once, so a
+		// duplicate response must not block while c.mu is held.
+		select {
+		case ch <- resp:
+		default:
+		}
+	}
+}
+
+func parseRequestID(raw json.RawMessage) (int64, bool) {
+	t := bytes.Trim(bytes.TrimSpace(raw), `"`)
+	id, err := strconv.ParseInt(string(t), 10, 64)
+	return id, err == nil
+}
+
+func (c *Client) handleNotification(n *Notification) {
+	if n.Method == "textDocument/publishDiagnostics" {
+		var p PublishDiagnosticsParams
+		if err := json.Unmarshal(n.Params, &p); err == nil && p.URI != "" {
+			c.storeDiagnostics(p)
+		}
+	}
+	select {
+	case c.notifications <- n:
+	default:
+		// Drop notification if channel is full
+	}
+}
+
+type serverReply struct {
+	ID      json.RawMessage `json:"id"`
+	Result  json.RawMessage `json:"result,omitempty"`
+	Error   *ResponseError  `json:"error,omitempty"`
+	JSONRPC string          `json:"jsonrpc"`
+}
+
+// replyToServerRequest answers a request the server sends to the client so the
+// server never waits on a reply that does not come.
+func (c *Client) replyToServerRequest(id json.RawMessage, method string, params json.RawMessage) {
+	reply := serverReply{ID: id, JSONRPC: "2.0"}
+	switch method {
+	case "window/workDoneProgress/create", "client/registerCapability", "client/unregisterCapability":
+		reply.Result = json.RawMessage("null")
+	case "workspace/configuration":
+		var p struct {
+			Items []json.RawMessage `json:"items"`
+		}
+		_ = json.Unmarshal(params, &p)
+		nulls := make([]json.RawMessage, len(p.Items))
+		for i := range nulls {
+			nulls[i] = json.RawMessage("null")
+		}
+		data, err := json.Marshal(nulls)
+		if err != nil {
+			return
+		}
+		reply.Result = data
+	default:
+		reply.Error = &ResponseError{Code: -32601, Message: "method not found: " + method}
+	}
+	_ = c.send(reply)
+}
+
+func (c *Client) storeDiagnostics(p PublishDiagnosticsParams) {
+	c.diagMu.Lock()
+	defer c.diagMu.Unlock()
+	if _, known := c.diags[p.URI]; !known && len(c.diags) >= maxDiagnosticURIs {
+		for k := range c.diags {
+			delete(c.diags, k)
+			break
+		}
+	}
+	c.diagGen++
+	c.diags[p.URI] = diagState{items: p.Diagnostics, gen: c.diagGen}
+	close(c.diagWake)
+	c.diagWake = make(chan struct{})
+}
+
+// Diagnostics returns the latest diagnostics the server published for uri and
+// a generation that grows with every publish (0 when none was published).
+func (c *Client) Diagnostics(uri string) ([]Diagnostic, uint64) {
+	c.diagMu.Lock()
+	defer c.diagMu.Unlock()
+	st := c.diags[uri]
+	return st.items, st.gen
+}
+
+// WaitDiagnostics waits until diagnostics for uri newer than generation after
+// exist. It returns false when ctx ends or the client closes first.
+func (c *Client) WaitDiagnostics(ctx context.Context, uri string, after uint64) ([]Diagnostic, bool) {
+	for {
+		c.diagMu.Lock()
+		st := c.diags[uri]
+		wake := c.diagWake
+		c.diagMu.Unlock()
+		if st.gen > after {
+			return st.items, true
+		}
+		select {
+		case <-wake:
+		case <-ctx.Done():
+			return nil, false
+		case <-c.done:
+			return nil, false
 		}
 	}
 }

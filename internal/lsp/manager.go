@@ -26,6 +26,10 @@ const (
 	ReaperInterval = 60 * time.Second
 	// ShutdownTimeout is the timeout for graceful LSP server shutdown.
 	ShutdownTimeout = 2 * time.Second
+	// MaxOpenDocs is the most documents kept open per server before the least recently used one is closed.
+	MaxOpenDocs = 200
+	// DiagnosticsWait is the longest the diagnostics action waits for a fresh publish.
+	DiagnosticsWait = 5 * time.Second
 )
 
 // Manager manages LSP servers for different languages.
@@ -34,6 +38,7 @@ const (
 // Never acquire m.mu while holding srv.mu.
 type Manager struct {
 	servers       map[protocol.Language]*ManagedServer
+	initLocks     map[protocol.Language]*sync.Mutex
 	logger        *slog.Logger
 	stopReaper    chan struct{}
 	workspaceRoot string
@@ -49,11 +54,21 @@ type ManagedServer struct {
 	lastUsed     time.Time
 	initErr      error
 	client       *Client
-	openDocs     map[string]int
+	openDocs     map[string]*docState
 	language     protocol.Language
 	capabilities ServerCapabilities
 	mu           sync.Mutex
+	docClock     uint64
+	inflight     int
 	ready        bool
+}
+
+// docState is what the server last received for an open document.
+type docState struct {
+	modTime  time.Time
+	size     int64
+	version  int
+	lastUsed uint64
 }
 
 // ServerConfig contains the configuration for an LSP server.
@@ -120,6 +135,7 @@ func (m *Manager) SetTimeout(d time.Duration) {
 func NewManager(workspaceRoot string, logger *slog.Logger) *Manager {
 	m := &Manager{
 		servers:       make(map[protocol.Language]*ManagedServer),
+		initLocks:     make(map[protocol.Language]*sync.Mutex),
 		timeout:       DefaultLSPTimeout,
 		idleTimeout:   DefaultIdleTimeout,
 		workspaceRoot: workspaceRoot,
@@ -135,43 +151,93 @@ func NewManager(workspaceRoot string, logger *slog.Logger) *Manager {
 
 // GetServer returns or creates an LSP server for the given language.
 func (m *Manager) GetServer(ctx context.Context, lang protocol.Language) (*ManagedServer, error) {
-	m.mu.RLock()
-	srv, exists := m.servers[lang]
-	m.mu.RUnlock()
+	srv, release, err := m.acquireServer(ctx, lang)
+	if err != nil {
+		return nil, err
+	}
+	release()
+	return srv, nil
+}
 
-	// A cached server is only reusable if it is both initialized and still
-	// running — a crashed language server stays in the map with ready==true, so
-	// without the liveness check every later call would be routed to a dead
-	// process and block until timeout.
-	if exists && srv.ready && srv.client.IsRunning() {
-		// Update lastUsed with server's own lock to avoid race condition
-		srv.mu.Lock()
-		srv.lastUsed = time.Now()
-		srv.mu.Unlock()
-		return srv, nil
+// acquireServer returns a ready server marked in use. The caller must call
+// release when its request ends so the idle reaper keeps the server alive.
+func (m *Manager) acquireServer(ctx context.Context, lang protocol.Language) (*ManagedServer, func(), error) {
+	if srv := m.cachedServer(lang); srv != nil {
+		return srv, m.releaser(srv), nil
 	}
 
-	// Create new server
+	// One start per language at a time. m.mu stays free during the slow
+	// initialize handshake so other languages are not blocked.
+	lock := m.initLock(lang)
+	lock.Lock()
+	defer lock.Unlock()
+
+	if srv := m.cachedServer(lang); srv != nil {
+		return srv, m.releaser(srv), nil
+	}
+
+	srv, err := m.startServer(ctx, lang)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	// Double-check after acquiring write lock
-	if srv, ok := m.servers[lang]; ok && srv.ready && srv.client.IsRunning() {
-		srv.mu.Lock()
-		srv.lastUsed = time.Now()
-		srv.mu.Unlock()
-		return srv, nil
+	if m.stopped {
+		m.mu.Unlock()
+		_ = srv.client.Close()
+		return nil, nil, errors.New(errors.ErrLSPCommunication, "LSP manager is closed")
 	}
+	stale := m.servers[lang]
+	m.servers[lang] = srv
+	m.mu.Unlock()
 
-	// Evict a stale entry (crashed or never-ready) before spawning a replacement.
-	// Its process has already exited, so close it asynchronously to avoid holding
-	// m.mu on the (fast) cmd.Wait().
-	if stale, ok := m.servers[lang]; ok {
-		delete(m.servers, lang)
+	if stale != nil {
 		go func() { _ = stale.client.Close() }()
 	}
+	m.logger.Info("started LSP server", "language", lang)
+	return srv, m.releaser(srv), nil
+}
 
-	// Check if server config exists
+func (m *Manager) initLock(lang protocol.Language) *sync.Mutex {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	l, ok := m.initLocks[lang]
+	if !ok {
+		l = &sync.Mutex{}
+		m.initLocks[lang] = l
+	}
+	return l
+}
+
+// cachedServer returns a live ready server with its in-use count raised, or
+// nil. A crashed server stays in the map, so liveness is checked too.
+func (m *Manager) cachedServer(lang protocol.Language) *ManagedServer {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	srv, ok := m.servers[lang]
+	if !ok || !srv.ready || !srv.client.IsRunning() {
+		return nil
+	}
+	srv.mu.Lock()
+	srv.inflight++
+	srv.mu.Unlock()
+	return srv
+}
+
+func (m *Manager) releaser(srv *ManagedServer) func() {
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			srv.mu.Lock()
+			srv.inflight--
+			srv.lastUsed = time.Now()
+			srv.mu.Unlock()
+		})
+	}
+}
+
+// startServer spawns and initializes a server. The result has inflight=1.
+func (m *Manager) startServer(ctx context.Context, lang protocol.Language) (*ManagedServer, error) {
 	config, ok := DefaultServerConfigs[lang]
 	if !ok {
 		return nil, errors.New(errors.ErrLSPServerNotFound, fmt.Sprintf("no LSP server configured for language: %s", lang)).
@@ -179,7 +245,6 @@ func (m *Manager) GetServer(ctx context.Context, lang protocol.Language) (*Manag
 			WithRemediation("Configure an LSP server for this language or use a supported language")
 	}
 
-	// Check if command is available
 	cmdPath, err := exec.LookPath(config.Command[0])
 	if err != nil {
 		return nil, errors.NewLSPServerNotFound(string(lang), config.Command[0])
@@ -194,16 +259,13 @@ func (m *Manager) GetServer(ctx context.Context, lang protocol.Language) (*Manag
 			WithRemediation("Only whitelisted LSP server binaries are allowed for security reasons")
 	}
 
-	// Create command — use exec.Command (not CommandContext) so the LSP
-	// subprocess is not killed when the request-scoped context expires.
+	// exec.Command, not CommandContext: the server must outlive the request context.
 	args := append(config.Command[1:], config.Args...)
 	cmd := exec.Command(cmdPath, args...)
 	cmd.Env = os.Environ()
 	cmd.Dir = m.workspaceRoot
-	// Create client
 	client, err := NewClient(cmd)
 	if err != nil {
-		// Ensure process is killed if client creation fails
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
@@ -213,48 +275,30 @@ func (m *Manager) GetServer(ctx context.Context, lang protocol.Language) (*Manag
 			WithRemediation("Ensure the LSP server binary is executable and compatible with your system")
 	}
 
-	newSrv := &ManagedServer{
+	srv := &ManagedServer{
 		client:   client,
 		language: lang,
 		lastUsed: time.Now(),
-		openDocs: make(map[string]int),
+		openDocs: make(map[string]*docState),
+		inflight: 1,
 	}
 
-	// Setup cleanup on failure - ensures resources are freed if initialization fails
-	var initialized bool
-	defer func() {
-		if !initialized {
-			_ = client.Close()
-			// Ensure process is killed on initialization failure
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-			}
-		}
-	}()
-
-	// Initialize server
-	if err := m.initializeServer(ctx, newSrv); err != nil {
-		newSrv.initErr = err
+	if err := m.initializeServer(ctx, srv); err != nil {
+		srv.initErr = err
 		wrapped := errors.Wrap(errors.ErrLSPInitFailed, "LSP server initialization failed", err).
 			WithContext("language", string(lang)).
 			WithContext("command", config.Command[0]).
 			WithRemediation("Check LSP server logs for initialization errors")
-		// Surface the server's own stderr (e.g. "command not found", missing
-		// module) so the failure is diagnosable instead of opaque.
+		// The server's own stderr (missing module, bad config) explains the failure.
 		if stderr := client.RecentStderr(); stderr != "" {
 			wrapped = wrapped.WithContext("stderr", stderr)
 		}
+		_ = client.Close()
 		return nil, wrapped
 	}
 
-	// Mark as successfully initialized to prevent cleanup
-	initialized = true
-
-	newSrv.ready = true
-	m.servers[lang] = newSrv
-	m.logger.Info("started LSP server", "language", lang, "command", config.Command[0])
-
-	return newSrv, nil
+	srv.ready = true
+	return srv, nil
 }
 
 // initializeServer performs the LSP initialization handshake.
@@ -264,13 +308,17 @@ func (m *Manager) initializeServer(ctx context.Context, srv *ManagedServer) erro
 	defer cancel()
 
 	// Build root URI
-	rootURI := "file://" + m.workspaceRoot
+	rootURI := fileToURI(m.workspaceRoot)
 
 	// Send initialize request
 	params := InitializeParams{
 		ProcessID: os.Getpid(),
 		RootURI:   rootURI,
+		WorkspaceFolders: []WorkspaceFolder{
+			{URI: rootURI, Name: filepath.Base(m.workspaceRoot)},
+		},
 		Capabilities: Capabilities{
+			Workspace: WorkspaceClientCapabilities{WorkspaceFolders: true, Configuration: true},
 			TextDocument: TextDocumentClientCapabilities{
 				Hover: HoverCapability{
 					ContentFormat: []string{"markdown", "plaintext"},
@@ -303,90 +351,80 @@ func (m *Manager) initializeServer(ctx context.Context, srv *ManagedServer) erro
 	return nil
 }
 
-// Hover performs a hover request at the given position.
+// openFile returns a server for file with the document open and current. The
+// caller must call release. changed reports that the server just received new
+// text for the document.
+func (m *Manager) openFile(ctx context.Context, file string) (srv *ManagedServer, release func(), changed bool, err error) {
+	srv, release, err = m.acquireServer(ctx, protocol.DetectLanguage(file))
+	if err != nil {
+		return nil, nil, false, err
+	}
+	changed, err = m.ensureDocumentOpen(ctx, srv, file)
+	if err != nil {
+		release()
+		return nil, nil, false, err
+	}
+	return srv, release, changed, nil
+}
+
+func positionParams(file string, line, col int) TextDocumentPositionParams {
+	return TextDocumentPositionParams{
+		TextDocument: TextDocumentIdentifier{URI: fileToURI(file)},
+		Position:     Position{Line: line - 1, Character: col - 1},
+	}
+}
+
+// isNullResult reports a JSON null or absent result.
+func isNullResult(raw json.RawMessage) bool {
+	return len(raw) == 0 || string(raw) == "null"
+}
+
+// Hover performs a hover request. line is 1-indexed and col is a 1-indexed
+// UTF-16 code unit offset. A nil result means the server returned null.
 func (m *Manager) Hover(ctx context.Context, file string, line, col int) (*HoverResult, error) {
-	lang := protocol.DetectLanguage(file)
-	srv, err := m.GetServer(ctx, lang)
+	srv, release, _, err := m.openFile(ctx, file)
 	if err != nil {
 		return nil, err
 	}
-
-	// Ensure document is open
-	err = m.ensureDocumentOpen(ctx, srv, file)
-	if err != nil {
-		return nil, err
-	}
-
-	params := HoverParams{
-		TextDocumentPositionParams: TextDocumentPositionParams{
-			TextDocument: TextDocumentIdentifier{
-				URI: fileToURI(file),
-			},
-			Position: Position{
-				Line:      line - 1, // Convert to 0-indexed
-				Character: col - 1,
-			},
-		},
-	}
+	defer release()
 
 	ctx, cancel := context.WithTimeout(ctx, m.timeout)
 	defer cancel()
 
-	resp, err := srv.client.Call(ctx, "textDocument/hover", params)
+	resp, err := srv.client.Call(ctx, "textDocument/hover", HoverParams{TextDocumentPositionParams: positionParams(file, line, col)})
 	if err != nil {
 		return nil, fmt.Errorf("hover request failed: %w", err)
 	}
-
-	if resp.Result == nil || string(resp.Result) == "null" {
-		return nil, nil // No hover info
+	if isNullResult(resp.Result) {
+		return nil, nil
 	}
 
 	var result HoverResult
 	if err := json.Unmarshal(resp.Result, &result); err != nil {
 		return nil, fmt.Errorf("failed to parse hover result: %w", err)
 	}
-
 	return &result, nil
 }
 
-// Definition finds the definition of the symbol at the given position.
+// Definition finds the definition of the symbol at the given position. The
+// result is nil when the server returned null and empty when it returned [].
 func (m *Manager) Definition(ctx context.Context, file string, line, col int) ([]Location, error) {
-	lang := protocol.DetectLanguage(file)
-	srv, err := m.GetServer(ctx, lang)
+	srv, release, _, err := m.openFile(ctx, file)
 	if err != nil {
 		return nil, err
 	}
-
-	// Ensure document is open
-	err = m.ensureDocumentOpen(ctx, srv, file)
-	if err != nil {
-		return nil, err
-	}
-
-	params := DefinitionParams{
-		TextDocumentPositionParams: TextDocumentPositionParams{
-			TextDocument: TextDocumentIdentifier{
-				URI: fileToURI(file),
-			},
-			Position: Position{
-				Line:      line - 1,
-				Character: col - 1,
-			},
-		},
-	}
+	defer release()
 
 	ctx, cancel := context.WithTimeout(ctx, m.timeout)
 	defer cancel()
 
-	resp, err := srv.client.Call(ctx, "textDocument/definition", params)
+	resp, err := srv.client.Call(ctx, "textDocument/definition", DefinitionParams{TextDocumentPositionParams: positionParams(file, line, col)})
 	if err != nil {
 		return nil, fmt.Errorf("definition request failed: %w", err)
 	}
-
-	if resp.Result == nil || string(resp.Result) == "null" {
+	if isNullResult(resp.Result) {
 		return nil, nil
 	}
-
 	return parseDefinitionResult(resp.Result)
 }
 
@@ -438,44 +476,27 @@ func parseDefinitionResult(raw json.RawMessage) ([]Location, error) {
 	return nil, nil
 }
 
-// References finds all references to the symbol at the given position.
+// References finds all references to the symbol at the given position. The
+// result is nil when the server returned null and empty when it returned [].
 func (m *Manager) References(ctx context.Context, file string, line, col int, includeDeclaration bool) ([]Location, error) {
-	lang := protocol.DetectLanguage(file)
-	srv, err := m.GetServer(ctx, lang)
+	srv, release, _, err := m.openFile(ctx, file)
 	if err != nil {
 		return nil, err
 	}
-
-	// Ensure document is open
-	err = m.ensureDocumentOpen(ctx, srv, file)
-	if err != nil {
-		return nil, err
-	}
-
-	params := ReferenceParams{
-		TextDocumentPositionParams: TextDocumentPositionParams{
-			TextDocument: TextDocumentIdentifier{
-				URI: fileToURI(file),
-			},
-			Position: Position{
-				Line:      line - 1,
-				Character: col - 1,
-			},
-		},
-		Context: ReferenceContext{
-			IncludeDeclaration: includeDeclaration,
-		},
-	}
+	defer release()
 
 	ctx, cancel := context.WithTimeout(ctx, m.timeout)
 	defer cancel()
 
+	params := ReferenceParams{
+		TextDocumentPositionParams: positionParams(file, line, col),
+		Context:                    ReferenceContext{IncludeDeclaration: includeDeclaration},
+	}
 	resp, err := srv.client.Call(ctx, "textDocument/references", params)
 	if err != nil {
 		return nil, fmt.Errorf("references request failed: %w", err)
 	}
-
-	if resp.Result == nil || string(resp.Result) == "null" {
+	if isNullResult(resp.Result) {
 		return nil, nil
 	}
 
@@ -483,57 +504,154 @@ func (m *Manager) References(ctx context.Context, file string, line, col int, in
 	if err := json.Unmarshal(resp.Result, &locations); err != nil {
 		return nil, fmt.Errorf("failed to parse references result: %w", err)
 	}
-
 	return locations, nil
 }
 
-// ensureDocumentOpen opens a document if not already open.
-// It reads the file content outside the lock (to avoid holding the lock during I/O),
-// then holds srv.mu for the entire check-and-send sequence to prevent duplicate didOpen
-// notifications from concurrent goroutines.
-func (m *Manager) ensureDocumentOpen(_ context.Context, srv *ManagedServer, file string) error {
+// Rename asks the server for the edits that rename the symbol at the position.
+// It never applies them. A nil result means the server returned null.
+func (m *Manager) Rename(ctx context.Context, file string, line, col int, newName string) (*WorkspaceEdit, error) {
+	srv, release, _, err := m.openFile(ctx, file)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	ctx, cancel := context.WithTimeout(ctx, m.timeout)
+	defer cancel()
+
+	resp, err := srv.client.Call(ctx, "textDocument/rename", RenameParams{
+		TextDocumentPositionParams: positionParams(file, line, col),
+		NewName:                    newName,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("rename request failed: %w", err)
+	}
+	if isNullResult(resp.Result) {
+		return nil, nil
+	}
+
+	var edit WorkspaceEdit
+	if err := json.Unmarshal(resp.Result, &edit); err != nil {
+		return nil, fmt.Errorf("failed to parse rename result: %w", err)
+	}
+	return &edit, nil
+}
+
+// Diagnostics returns the diagnostics the server published for the file. When
+// the server just received new text it waits up to DiagnosticsWait for a fresh
+// publish. fresh is false when none arrived in time.
+func (m *Manager) Diagnostics(ctx context.Context, file string) (diags []Diagnostic, fresh bool, err error) {
+	srv, release, err := m.acquireServer(ctx, protocol.DetectLanguage(file))
+	if err != nil {
+		return nil, false, err
+	}
+	defer release()
+
+	uri := fileToURI(file)
+	_, before := srv.client.Diagnostics(uri)
+
+	changed, err := m.ensureDocumentOpen(ctx, srv, file)
+	if err != nil {
+		return nil, false, err
+	}
+
+	if !changed {
+		if items, gen := srv.client.Diagnostics(uri); gen > 0 {
+			return items, true, nil
+		}
+	}
+
+	wait := min(m.timeout, DiagnosticsWait)
+	waitCtx, cancel := context.WithTimeout(ctx, wait)
+	defer cancel()
+	items, ok := srv.client.WaitDiagnostics(waitCtx, uri, before)
+	return items, ok, nil
+}
+
+// ensureDocumentOpen makes the server's copy of file match the disk. It sends
+// didOpen for a new document and a full-text didChange when the file changed
+// since the last send. changed reports whether it sent either.
+func (m *Manager) ensureDocumentOpen(_ context.Context, srv *ManagedServer, file string) (changed bool, err error) {
 	uri := fileToURI(file)
 
-	// Quick check under lock — common fast path.
+	info, err := os.Stat(file)
+	if err != nil {
+		return false, fmt.Errorf("failed to read file: %w", err)
+	}
+
 	srv.mu.Lock()
-	if _, ok := srv.openDocs[uri]; ok {
+	if st, ok := srv.openDocs[uri]; ok && st.size == info.Size() && st.modTime.Equal(info.ModTime()) {
+		srv.docClock++
+		st.lastUsed = srv.docClock
 		srv.mu.Unlock()
-		return nil
+		return false, nil
 	}
 	srv.mu.Unlock()
 
-	// Read file content outside the lock to avoid holding it during I/O.
 	content, err := os.ReadFile(file)
 	if err != nil {
-		return fmt.Errorf("failed to read file: %w", err)
+		return false, fmt.Errorf("failed to read file: %w", err)
 	}
 
-	langID := languageToLSPID(srv.language)
-
-	// Re-acquire lock and re-check to prevent TOCTOU race: two goroutines could
-	// both pass the fast-path check above and both try to send didOpen.
+	// The lock spans check and send so two goroutines cannot interleave
+	// didOpen/didChange for one document.
 	srv.mu.Lock()
 	defer srv.mu.Unlock()
 
-	if _, ok := srv.openDocs[uri]; ok {
-		return nil
+	srv.docClock++
+	st, open := srv.openDocs[uri]
+	if open {
+		st.version++
+		err = srv.client.Notify("textDocument/didChange", DidChangeTextDocumentParams{
+			TextDocument:   VersionedTextDocumentIdentifier{URI: uri, Version: st.version},
+			ContentChanges: []TextDocumentContentChangeEvent{{Text: string(content)}},
+		})
+		if err != nil {
+			return false, fmt.Errorf("didChange failed: %w", err)
+		}
+	} else {
+		st = &docState{version: 1}
+		err = srv.client.Notify("textDocument/didOpen", DidOpenTextDocumentParams{
+			TextDocument: TextDocumentItem{
+				URI:        uri,
+				LanguageID: languageToLSPID(srv.language),
+				Version:    st.version,
+				Text:       string(content),
+			},
+		})
+		if err != nil {
+			return false, fmt.Errorf("didOpen failed: %w", err)
+		}
+		srv.openDocs[uri] = st
 	}
+	st.modTime, st.size, st.lastUsed = info.ModTime(), info.Size(), srv.docClock
 
-	params := DidOpenTextDocumentParams{
-		TextDocument: TextDocumentItem{
-			URI:        uri,
-			LanguageID: langID,
-			Version:    1,
-			Text:       string(content),
-		},
+	srv.evictLRULocked(uri)
+	return true, nil
+}
+
+// evictLRULocked closes the least recently used documents beyond MaxOpenDocs,
+// never the one named keep. The caller holds srv.mu.
+func (srv *ManagedServer) evictLRULocked(keep string) {
+	for len(srv.openDocs) > MaxOpenDocs {
+		var oldest string
+		var oldestUse uint64
+		for uri, st := range srv.openDocs {
+			if uri == keep {
+				continue
+			}
+			if oldest == "" || st.lastUsed < oldestUse {
+				oldest, oldestUse = uri, st.lastUsed
+			}
+		}
+		if oldest == "" {
+			return
+		}
+		delete(srv.openDocs, oldest)
+		_ = srv.client.Notify("textDocument/didClose", DidCloseTextDocumentParams{
+			TextDocument: TextDocumentIdentifier{URI: oldest},
+		})
 	}
-
-	if err := srv.client.Notify("textDocument/didOpen", params); err != nil {
-		return fmt.Errorf("didOpen failed: %w", err)
-	}
-
-	srv.openDocs[uri] = 1
-	return nil
 }
 
 // CloseDocument closes a document in the server.
@@ -556,13 +674,9 @@ func (m *Manager) CloseDocument(_ context.Context, lang protocol.Language, file 
 	delete(srv.openDocs, uri)
 	srv.mu.Unlock()
 
-	params := DidCloseTextDocumentParams{
-		TextDocument: TextDocumentIdentifier{
-			URI: uri,
-		},
-	}
-
-	return srv.client.Notify("textDocument/didClose", params)
+	return srv.client.Notify("textDocument/didClose", DidCloseTextDocumentParams{
+		TextDocument: TextDocumentIdentifier{URI: uri},
+	})
 }
 
 // reapIdleServers periodically closes idle servers.
@@ -575,32 +689,34 @@ func (m *Manager) reapIdleServers() {
 		case <-m.stopReaper:
 			return
 		case <-ticker.C:
-			// Collect idle servers first to avoid holding the lock while closing
-			var toClose []*ManagedServer
-			var toCloseLanguages []protocol.Language
-
-			m.mu.Lock()
-			for lang, srv := range m.servers {
-				// Check lastUsed with server's lock to avoid race condition
-				srv.mu.Lock()
-				idle := time.Since(srv.lastUsed) > m.idleTimeout
-				srv.mu.Unlock()
-
-				if idle {
-					toClose = append(toClose, srv)
-					toCloseLanguages = append(toCloseLanguages, lang)
-					delete(m.servers, lang)
-				}
-			}
-			m.mu.Unlock()
-
-			// Close servers outside the lock to prevent deadlock
-			// (Close can block waiting for the process to exit)
-			for i, srv := range toClose {
-				m.logger.Info("closing idle LSP server", "language", toCloseLanguages[i])
-				_ = srv.client.Close()
-			}
+			m.reapOnce()
 		}
+	}
+}
+
+// reapOnce closes servers that are idle and have no request in flight.
+func (m *Manager) reapOnce() {
+	var toClose []*ManagedServer
+	var langs []protocol.Language
+
+	m.mu.Lock()
+	for lang, srv := range m.servers {
+		srv.mu.Lock()
+		idle := srv.inflight == 0 && time.Since(srv.lastUsed) > m.idleTimeout
+		srv.mu.Unlock()
+
+		if idle {
+			toClose = append(toClose, srv)
+			langs = append(langs, lang)
+			delete(m.servers, lang)
+		}
+	}
+	m.mu.Unlock()
+
+	// Close outside the lock: Close can block waiting for the process to exit.
+	for i, srv := range toClose {
+		m.logger.Info("closing idle LSP server", "language", langs[i])
+		_ = srv.client.Close()
 	}
 }
 
@@ -610,21 +726,25 @@ func (m *Manager) Close() error {
 		close(m.stopReaper)
 
 		m.mu.Lock()
-		defer m.mu.Unlock()
-
 		m.stopped = true
-
-		for lang, srv := range m.servers {
-			m.logger.Info("shutting down LSP server", "language", lang)
-			// Try graceful shutdown
-			ctx, cancel := context.WithTimeout(context.Background(), ShutdownTimeout)
-			_, _ = srv.client.Call(ctx, "shutdown", nil)
-			cancel()
-			_ = srv.client.Notify("exit", nil)
-			_ = srv.client.Close()
-		}
-
+		servers := m.servers
 		m.servers = make(map[protocol.Language]*ManagedServer)
+		m.mu.Unlock()
+
+		var wg sync.WaitGroup
+		for lang, srv := range servers {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				m.logger.Info("shutting down LSP server", "language", lang)
+				ctx, cancel := context.WithTimeout(context.Background(), ShutdownTimeout)
+				_, _ = srv.client.Call(ctx, "shutdown", nil)
+				cancel()
+				_ = srv.client.Notify("exit", nil)
+				_ = srv.client.Close()
+			}()
+		}
+		wg.Wait()
 	})
 	return nil
 }
@@ -649,12 +769,14 @@ func fileToURI(file string) string {
 	return (&url.URL{Scheme: "file", Path: absPath}).String()
 }
 
-// URIToFile converts a file URI to a file path.
+// URIToFile converts a file URI to a percent-decoded file path. Other input is
+// returned unchanged.
 func URIToFile(uri string) string {
-	if len(uri) > 7 && uri[:7] == "file://" {
-		return uri[7:]
+	u, err := url.Parse(uri)
+	if err != nil || u.Scheme != "file" {
+		return uri
 	}
-	return uri
+	return u.Path
 }
 
 // languageToLSPID converts a language to LSP language ID.
