@@ -2,6 +2,7 @@ package util
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -371,5 +372,26 @@ func BenchmarkCompileRegexUncached(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		_, _ = CompileRegexUncached(pattern)
+	}
+}
+
+// G13: a full cache evicts one entry per insert instead of resetting.
+func TestCompileRegexEvictsOneWhenFull(t *testing.T) {
+	ClearRegexCache()
+	t.Cleanup(ClearRegexCache)
+
+	for i := range MaxCacheSize {
+		if _, err := CompileRegex(fmt.Sprintf("p%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := CacheStats(); got != MaxCacheSize {
+		t.Fatalf("CacheStats = %d, want %d", got, MaxCacheSize)
+	}
+	if _, err := CompileRegex("overflow"); err != nil {
+		t.Fatal(err)
+	}
+	if got := CacheStats(); got != MaxCacheSize {
+		t.Errorf("CacheStats after overflow = %d, want %d (single eviction)", got, MaxCacheSize)
 	}
 }

@@ -13,7 +13,7 @@ const (
 	MaxPatternLength = 1000
 
 	// MaxCacheSize is the maximum number of patterns to cache.
-	// When exceeded, the cache is cleared to prevent unbounded memory growth.
+	// At the limit, each insert evicts one random entry.
 	MaxCacheSize = 10000
 )
 
@@ -96,9 +96,12 @@ func CompileRegex(pattern string) (*regexp.Regexp, error) {
 		return cached, nil
 	}
 
-	// Check cache size and clear if too large
+	// Evict one arbitrary entry (map order is random) so a full cache keeps most of its hot patterns.
 	if len(regexCache) >= MaxCacheSize {
-		regexCache = make(map[string]*regexp.Regexp)
+		for k := range regexCache {
+			delete(regexCache, k)
+			break
+		}
 	}
 
 	regexCache[pattern] = re
