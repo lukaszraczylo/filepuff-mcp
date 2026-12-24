@@ -216,6 +216,10 @@ func (s *Server) collectASTCandidates(ctx context.Context, p *astQueryParams, ex
 				}
 				info = target
 			}
+			// Opening a FIFO or device for reading can block forever.
+			if !info.Mode().IsRegular() {
+				return nil
+			}
 			// IsPathAllowed resolves symlinks, so a link leaving the workspace is skipped.
 			if !s.cfg.IsPathAllowed(path) {
 				return nil

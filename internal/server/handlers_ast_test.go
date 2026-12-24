@@ -3,9 +3,11 @@ package server
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 )
@@ -238,5 +240,32 @@ func TestASTQueryDataLanguagesRejected(t *testing.T) {
 				t.Errorf("want unsupported-language tool error, got isErr=%v %q", isErr, text)
 			}
 		})
+	}
+}
+
+func TestASTQuerySkipsFIFO(t *testing.T) {
+	srv, dir := newFeaturesServer(t)
+	if err := exec.Command("mkfifo", filepath.Join(dir, "x.go")).Run(); err != nil {
+		t.Skipf("mkfifo unavailable: %v", err)
+	}
+	type out struct {
+		text  string
+		isErr bool
+	}
+	done := make(chan out, 1)
+	go func() {
+		text, isErr := runAST(t, srv, map[string]interface{}{"pattern": "func $NAME() $RET", "language": "go", "paths": []interface{}{dir}})
+		done <- out{text, isErr}
+	}()
+	select {
+	case o := <-done:
+		if o.isErr {
+			t.Errorf("unexpected tool error: %q", o.text)
+		}
+		if !strings.Contains(o.text, "a.go") {
+			t.Errorf("regular files must still match: %q", o.text)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("ast_query hung on a FIFO named x.go")
 	}
 }
