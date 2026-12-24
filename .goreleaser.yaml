@@ -16,8 +16,7 @@ partial:
 
 before:
   hooks:
-    - go mod tidy
-    - go generate ./...
+    - go mod verify
 
 builds:
   - id: mcp-filepuff-cgo
@@ -114,9 +113,9 @@ homebrew_casks:
           end
 
 dockers:
-  - image_templates:
-      - "ghcr.io/lukaszraczylo/filepuff-mcp:{{ .Tag }}"
-      - "ghcr.io/lukaszraczylo/filepuff-mcp:latest"
+  - id: image-amd64
+    image_templates:
+      - "ghcr.io/lukaszraczylo/filepuff-mcp:{{ .Tag }}-amd64"
     ids:
       - mcp-filepuff-cgo
     use: buildx
@@ -125,6 +124,27 @@ dockers:
     goarch: amd64
     goos: linux
     dockerfile: Dockerfile
+  - id: image-arm64
+    image_templates:
+      - "ghcr.io/lukaszraczylo/filepuff-mcp:{{ .Tag }}-arm64"
+    ids:
+      - mcp-filepuff-cgo
+    use: buildx
+    build_flag_templates:
+      - "--platform=linux/arm64"
+    goarch: arm64
+    goos: linux
+    dockerfile: Dockerfile
+
+docker_manifests:
+  - name_template: "ghcr.io/lukaszraczylo/filepuff-mcp:{{ .Tag }}"
+    image_templates:
+      - "ghcr.io/lukaszraczylo/filepuff-mcp:{{ .Tag }}-amd64"
+      - "ghcr.io/lukaszraczylo/filepuff-mcp:{{ .Tag }}-arm64"
+  - name_template: "ghcr.io/lukaszraczylo/filepuff-mcp:latest"
+    image_templates:
+      - "ghcr.io/lukaszraczylo/filepuff-mcp:{{ .Tag }}-amd64"
+      - "ghcr.io/lukaszraczylo/filepuff-mcp:{{ .Tag }}-arm64"
 
 signs:
   - cmd: cosign

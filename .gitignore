@@ -2,3 +2,5 @@ TODO.md
 bin/mcp-filepuff
 mcp-filepuff
 dist/
+coverage.out
+.worktrees/

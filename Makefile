@@ -15,7 +15,10 @@ GOMOD=$(GOCMD) mod
 GOFMT=$(GOCMD) fmt
 
 # Build flags
-LDFLAGS=-ldflags "-s -w" -buildvcs=false
+VERSION ?= $(shell git describe --tags --always --dirty)
+COMMIT ?= $(shell git rev-parse --short HEAD)
+DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+LDFLAGS=-ldflags "-s -w -X main.version=$(VERSION) -X main.commit=$(COMMIT) -X main.date=$(DATE)" -buildvcs=false
 
 # Default target
 all: deps test build
@@ -43,14 +46,9 @@ build-all:
 test:
 	$(GOTEST) -v -coverprofile=coverage.out ./...
 
-# Run tests with race detector on critical packages
+# Run tests with race detector
 test-race:
-	@echo "Running race detector tests on critical packages..."
-	$(GOTEST) -v -race -timeout=5m ./internal/edit/...
-	$(GOTEST) -v -race -timeout=5m ./internal/lsp/...
-	$(GOTEST) -v -race -timeout=5m ./internal/parser/...
-	$(GOTEST) -v -race -timeout=5m ./internal/server/...
-	@echo "Race detector tests completed successfully"
+	$(GOTEST) -race -timeout=10m ./...
 
 # Run tests with short flag
 test-short:
@@ -88,7 +86,7 @@ help:
 	@echo "  build         - Build the binary"
 	@echo "  build-all     - Build for all platforms"
 	@echo "  test          - Run tests with coverage"
-	@echo "  test-race     - Run tests with race detector on critical packages"
+	@echo "  test-race     - Run all tests with race detector"
 	@echo "  test-all      - Run all tests including race detector"
 	@echo "  test-short    - Run short tests"
 	@echo "  lint          - Run linters"

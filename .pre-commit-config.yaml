@@ -31,7 +31,7 @@ repos:
 
   # golangci-lint
   - repo: https://github.com/golangci/golangci-lint
-    rev: v1.56.2
+    rev: v2.9.0
     hooks:
       - id: golangci-lint
         args: [--config=.golangci.yml]
@@ -45,7 +45,7 @@ repos:
 
 # Configuration for specific hooks
 default_language_version:
-  golang: "1.22"
+  golang: "1.26"
 
 # Don't run on CI by default (handled by GitHub Actions)
 ci:
