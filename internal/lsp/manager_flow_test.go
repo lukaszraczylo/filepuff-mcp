@@ -263,7 +263,7 @@ func TestSlowInitDoesNotBlockOtherLanguages(t *testing.T) {
 	logPath := filepath.Join(t.TempDir(), "fake.log")
 	t.Setenv("FAKE_LSP_LOG", logPath)
 	fakeBinDir(t, map[string]string{
-		"gopls":  "FAKE_INIT_DELAY=1500ms",
+		"gopls":  "FAKE_INIT_DELAY=3s",
 		"clangd": "FAKE_INIT_DELAY=0s",
 	})
 	root := t.TempDir()
@@ -277,12 +277,14 @@ func TestSlowInitDoesNotBlockOtherLanguages(t *testing.T) {
 	}()
 	time.Sleep(200 * time.Millisecond)
 
-	start := time.Now()
+	// Ordering, not elapsed time: the race detector slows process start-up too much for a time budget.
 	if _, err := m.GetServer(context.Background(), protocol.LangC); err != nil {
 		t.Fatalf("clangd: %v", err)
 	}
-	if d := time.Since(start); d > time.Second {
-		t.Errorf("C server waited %v for the slow Go init", d)
+	select {
+	case <-goDone:
+		t.Fatal("C server became ready only after the slow Go init finished")
+	default:
 	}
 	if err := <-goDone; err != nil {
 		t.Fatalf("gopls: %v", err)
