@@ -4,6 +4,7 @@ package parser
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/lukaszraczylo/mcp-filepuff/pkg/protocol"
@@ -58,316 +59,254 @@ func renderSymbolsOnly(syms []protocol.Symbol, lang protocol.Language) string {
 	return sb.String()
 }
 
-// ---- Go skeleton ----
+// elidedBody is the placeholder that replaces a function body.
+const elidedBody = "{ ... }"
 
-// skeletonGoBodyNodes lists Go node types that have a body field to replace.
-var skeletonGoBodyNodes = map[string]string{
-	"function_declaration": "body",
-	"method_declaration":   "body",
+// skeleton renders source with bodies elided. It keeps the blank lines of the
+// source between items, at most one at a time.
+type skeleton struct {
+	content []byte
 }
 
-func skeletonGo(tree *sitter.Tree, content []byte) string {
-	if tree == nil {
-		return string(content)
+func (k skeleton) text(n *sitter.Node) string {
+	return strings.TrimRight(string(k.content[n.StartByte():n.EndByte()]), "\r\n")
+}
+
+// head returns the source from the start of n up to the start of body, without
+// trailing whitespace.
+func (k skeleton) head(n, body *sitter.Node) string {
+	return strings.TrimRight(string(k.content[n.StartByte():body.StartByte()]), " \t\r\n")
+}
+
+// indent returns the leading whitespace of the line n starts on, or "" when
+// code precedes n on that line.
+func (k skeleton) indent(n *sitter.Node) string {
+	start := int(n.StartByte())
+	lineStart := start
+	for lineStart > 0 && k.content[lineStart-1] != '\n' {
+		lineStart--
 	}
-	root := tree.RootNode()
+	prefix := string(k.content[lineStart:start])
+	if strings.TrimLeft(prefix, " \t") != "" {
+		return ""
+	}
+	return prefix
+}
+
+// items writes the named children of parent, each rendered by render.
+func (k skeleton) items(sb *strings.Builder, parent *sitter.Node, render func(*sitter.Node) string) {
+	var prev *sitter.Node
+	for i := 0; i < int(parent.NamedChildCount()); i++ {
+		child := parent.NamedChild(i)
+		if child == nil {
+			continue
+		}
+		if prev != nil {
+			switch gap := int(child.StartPoint().Row) - k.endRow(prev); {
+			case gap <= 0:
+				sb.WriteString(" ")
+			case gap > 1:
+				sb.WriteString("\n\n")
+			default:
+				sb.WriteString("\n")
+			}
+		}
+		if prev == nil || int(child.StartPoint().Row) > k.endRow(prev) {
+			sb.WriteString(k.indent(child))
+		}
+		sb.WriteString(render(child))
+		prev = child
+	}
+	if prev != nil {
+		sb.WriteString("\n")
+	}
+}
+
+// endRow returns the last row n occupies. A node that ends with a newline (Rust
+// line comments) does not occupy the row after it.
+func (k skeleton) endRow(n *sitter.Node) int {
+	row := int(n.EndPoint().Row)
+	if n.EndByte() > n.StartByte() && k.content[n.EndByte()-1] == '\n' {
+		row--
+	}
+	return row
+}
+
+// block renders "header {", the rendered children of body, and a closing brace.
+func (k skeleton) block(n, body *sitter.Node, render func(*sitter.Node) string) string {
 	var sb strings.Builder
-	skeletonGoNode(root, content, &sb)
+	sb.WriteString(k.head(n, body))
+	if body.NamedChildCount() == 0 {
+		return sb.String() + " {}"
+	}
+	sb.WriteString(" {\n")
+	k.items(&sb, body, render)
+	sb.WriteString(k.indent(n))
+	sb.WriteString("}")
 	return sb.String()
 }
 
-func skeletonGoNode(node *sitter.Node, content []byte, sb *strings.Builder) {
-	if node == nil {
-		return
-	}
-	nodeType := node.Type()
+// fn renders a signature followed by the elided body.
+func (k skeleton) fn(n, body *sitter.Node) string {
+	return k.head(n, body) + " " + elidedBody
+}
 
-	if bodyField, ok := skeletonGoBodyNodes[nodeType]; ok {
-		body := node.ChildByFieldName(bodyField)
-		if body != nil {
-			sig := strings.TrimRight(string(content[node.StartByte():body.StartByte()]), " \t")
-			sb.WriteString(sig)
-			sb.WriteString("{ ... }\n\n")
-			return
-		}
-		sb.WriteString(string(content[node.StartByte():node.EndByte()]))
-		sb.WriteString("\n")
-		return
-	}
-
-	switch nodeType {
-	case "source_file":
-		for i := 0; i < int(node.ChildCount()); i++ {
-			child := node.Child(i)
-			if child == nil {
-				continue
+// replaceBodies renders n with each function body of the given node types
+// replaced by the placeholder.
+func (k skeleton) replaceBodies(n *sitter.Node, fnTypes ...string) string {
+	var ranges [][2]uint32
+	WalkTree(n, func(c *sitter.Node) bool {
+		if slices.Contains(fnTypes, c.Type()) {
+			if body := c.ChildByFieldName("body"); body != nil && body.Type() == "statement_block" {
+				ranges = append(ranges, [2]uint32{body.StartByte(), body.EndByte()})
+				return false
 			}
-			skeletonGoNode(child, content, sb)
 		}
-		return
-	case "comment":
-		sb.WriteString(string(content[node.StartByte():node.EndByte()]))
-		sb.WriteString("\n")
-		return
-	default:
-		sb.WriteString(string(content[node.StartByte():node.EndByte()]))
-		sb.WriteString("\n")
+		return true
+	})
+	var sb strings.Builder
+	pos := n.StartByte()
+	for _, r := range ranges {
+		sb.Write(k.content[pos:r[0]])
+		sb.WriteString(elidedBody)
+		pos = r[1]
 	}
+	sb.Write(k.content[pos:n.EndByte()])
+	return sb.String()
+}
+
+func renderSkeleton(tree *sitter.Tree, content []byte, rootRender func(k skeleton, n *sitter.Node) string) string {
+	if tree == nil {
+		return string(content)
+	}
+	k := skeleton{content: content}
+	var sb strings.Builder
+	k.items(&sb, tree.RootNode(), func(n *sitter.Node) string { return rootRender(k, n) })
+	return sb.String()
+}
+
+// ---- Go skeleton ----
+
+func skeletonGo(tree *sitter.Tree, content []byte) string {
+	return renderSkeleton(tree, content, func(k skeleton, n *sitter.Node) string {
+		switch n.Type() {
+		case "function_declaration", "method_declaration":
+			if body := n.ChildByFieldName("body"); body != nil {
+				return k.fn(n, body)
+			}
+		}
+		return k.text(n)
+	})
 }
 
 // ---- TypeScript / JavaScript skeleton ----
 
 func skeletonTS(tree *sitter.Tree, content []byte) string {
-	if tree == nil {
-		return string(content)
-	}
-	root := tree.RootNode()
-	var sb strings.Builder
-	skeletonTSNode(root, content, &sb)
-	return sb.String()
+	return renderSkeleton(tree, content, func(k skeleton, n *sitter.Node) string { return k.ts(n) })
 }
 
-func skeletonTSNode(node *sitter.Node, content []byte, sb *strings.Builder) {
-	if node == nil {
-		return
-	}
-	nodeType := node.Type()
-
-	switch nodeType {
-	case "program":
-		for i := 0; i < int(node.ChildCount()); i++ {
-			child := node.Child(i)
-			if child == nil {
-				continue
+func (k skeleton) ts(n *sitter.Node) string {
+	switch n.Type() {
+	case "export_statement":
+		if decl := n.ChildByFieldName("declaration"); decl != nil {
+			return string(k.content[n.StartByte():decl.StartByte()]) + k.ts(decl)
+		}
+		if val := n.ChildByFieldName("value"); val != nil {
+			return string(k.content[n.StartByte():val.StartByte()]) + k.ts(val)
+		}
+	case "function_declaration", "generator_function_declaration", "function_expression", "arrow_function":
+		if body := n.ChildByFieldName("body"); body != nil && body.Type() == "statement_block" {
+			return k.fn(n, body)
+		}
+	case "class_declaration", "abstract_class_declaration", "class":
+		if body := n.ChildByFieldName("body"); body != nil && body.Type() == "class_body" {
+			return k.block(n, body, k.ts)
+		}
+	case "method_definition":
+		if body := n.ChildByFieldName("body"); body != nil {
+			return k.fn(n, body)
+		}
+	case "expression_statement":
+		if n.NamedChildCount() == 1 {
+			if c := n.NamedChild(0); c.Type() == "internal_module" || c.Type() == "module" {
+				return k.ts(c)
 			}
-			skeletonTSNode(child, content, sb)
 		}
-		return
-	case "function_declaration":
-		body := node.ChildByFieldName("body")
-		if body != nil {
-			sig := strings.TrimRight(string(content[node.StartByte():body.StartByte()]), " \t")
-			sb.WriteString(sig)
-			sb.WriteString("{ ... }\n\n")
-			return
+	case "internal_module", "module":
+		if body := n.ChildByFieldName("body"); body != nil {
+			return k.block(n, body, k.ts)
 		}
-	case "class_declaration":
-		body := node.ChildByFieldName("body")
-		if body != nil {
-			header := strings.TrimRight(string(content[node.StartByte():body.StartByte()]), " \t")
-			sb.WriteString(header)
-			sb.WriteString("{\n")
-			for i := 0; i < int(body.ChildCount()); i++ {
-				child := body.Child(i)
-				if child == nil {
-					continue
-				}
-				if child.Type() == "method_definition" {
-					methBody := child.ChildByFieldName("body")
-					if methBody != nil {
-						methSig := strings.TrimRight(string(content[child.StartByte():methBody.StartByte()]), " \t")
-						sb.WriteString("  ")
-						sb.WriteString(methSig)
-						sb.WriteString("{ ... }\n")
-						continue
-					}
-				}
-				sb.WriteString("  ")
-				sb.WriteString(string(content[child.StartByte():child.EndByte()]))
-				sb.WriteString("\n")
-			}
-			sb.WriteString("}\n\n")
-			return
-		}
-	case "comment":
-		sb.WriteString(string(content[node.StartByte():node.EndByte()]))
-		sb.WriteString("\n")
-		return
+	case "lexical_declaration", "variable_declaration", "public_field_definition":
+		return k.replaceBodies(n, "arrow_function", "function_expression", "function")
 	}
-
-	sb.WriteString(string(content[node.StartByte():node.EndByte()]))
-	sb.WriteString("\n")
+	return k.text(n)
 }
 
 // ---- Python skeleton ----
 
+const pythonBodyIndent = "    "
+
 func skeletonPython(tree *sitter.Tree, content []byte) string {
-	if tree == nil {
-		return string(content)
-	}
-	root := tree.RootNode()
-	var sb strings.Builder
-	skeletonPythonNode(root, content, &sb, "")
-	return sb.String()
+	return renderSkeleton(tree, content, func(k skeleton, n *sitter.Node) string { return k.python(n) })
 }
 
-func skeletonPythonNode(node *sitter.Node, content []byte, sb *strings.Builder, indent string) {
-	if node == nil {
-		return
-	}
-	nodeType := node.Type()
-
-	switch nodeType {
-	case "module":
-		for i := 0; i < int(node.ChildCount()); i++ {
-			child := node.Child(i)
-			if child == nil {
-				continue
-			}
-			skeletonPythonNode(child, content, sb, indent)
-		}
-		return
+func (k skeleton) python(n *sitter.Node) string {
+	switch n.Type() {
 	case "decorated_definition":
-		// Emit the decorator line(s), then render the wrapped definition so its
-		// signature (def/class) is preserved — taking lines[0] of the whole node
-		// would keep only the first decorator and drop the signature entirely.
-		var def *sitter.Node
-		for i := 0; i < int(node.NamedChildCount()); i++ {
-			if child := node.NamedChild(i); child != nil {
-				if t := child.Type(); t == "function_definition" || t == "class_definition" {
-					def = child
-					break
-				}
-			}
+		def := n.ChildByFieldName("definition")
+		if def == nil {
+			return k.text(n)
 		}
-		if def != nil {
-			decText := strings.TrimRight(string(content[node.StartByte():def.StartByte()]), "\n")
-			for _, dl := range strings.Split(decText, "\n") {
-				if strings.TrimSpace(dl) == "" {
-					continue
-				}
-				sb.WriteString(indent)
-				sb.WriteString(dl)
-				sb.WriteString("\n")
-			}
-			skeletonPythonNode(def, content, sb, indent)
-			return
-		}
-		fallthrough
+		decorators := strings.TrimRight(string(k.content[n.StartByte():def.StartByte()]), " \t\r\n")
+		return decorators + "\n" + k.indent(n) + k.python(def)
 	case "function_definition":
-		nodeText := string(content[node.StartByte():node.EndByte()])
-		lines := strings.SplitN(nodeText, "\n", 2)
-		sb.WriteString(indent)
-		sb.WriteString(lines[0])
-		sb.WriteString("\n")
-		sb.WriteString(indent)
-		sb.WriteString("    ...\n\n")
-		return
-	case "class_definition":
-		body := node.ChildByFieldName("body")
-		if body != nil {
-			header := string(content[node.StartByte():body.StartByte()])
-			firstLine := strings.SplitN(header, "\n", 2)[0]
-			sb.WriteString(indent)
-			sb.WriteString(firstLine)
-			sb.WriteString("\n")
-			for i := 0; i < int(body.ChildCount()); i++ {
-				child := body.Child(i)
-				if child == nil {
-					continue
-				}
-				if child.Type() == "function_definition" || child.Type() == "decorated_definition" {
-					childText := string(content[child.StartByte():child.EndByte()])
-					childLines := strings.SplitN(childText, "\n", 2)
-					sb.WriteString(indent + "    ")
-					sb.WriteString(childLines[0])
-					sb.WriteString("\n")
-					sb.WriteString(indent + "        ...")
-					sb.WriteString("\n")
-					continue
-				}
-				if child.Type() == "expression_statement" {
-					sb.WriteString(indent + "    ")
-					sb.WriteString(string(content[child.StartByte():child.EndByte()]))
-					sb.WriteString("\n")
-					continue
-				}
-			}
-			sb.WriteString("\n")
-			return
+		if body := n.ChildByFieldName("body"); body != nil {
+			return k.head(n, body) + "\n" + k.pythonBodyIndent(n, body) + "..."
 		}
-	case "comment":
-		sb.WriteString(indent)
-		sb.WriteString(string(content[node.StartByte():node.EndByte()]))
+	case "class_definition":
+		body := n.ChildByFieldName("body")
+		if body == nil {
+			return k.text(n)
+		}
+		var sb strings.Builder
+		sb.WriteString(k.head(n, body))
 		sb.WriteString("\n")
-		return
+		if body.StartPoint().Row == n.StartPoint().Row {
+			sb.WriteString(k.indent(n) + pythonBodyIndent)
+		}
+		k.items(&sb, body, k.python)
+		return strings.TrimRight(sb.String(), "\n")
 	}
+	return k.text(n)
+}
 
-	sb.WriteString(indent)
-	sb.WriteString(string(content[node.StartByte():node.EndByte()]))
-	sb.WriteString("\n")
+func (k skeleton) pythonBodyIndent(n, body *sitter.Node) string {
+	if body.StartPoint().Row != n.StartPoint().Row {
+		if first := body.NamedChild(0); first != nil {
+			if ind := k.indent(first); ind != "" {
+				return ind
+			}
+		}
+	}
+	return k.indent(n) + pythonBodyIndent
 }
 
 // ---- Rust skeleton ----
 
 func skeletonRust(tree *sitter.Tree, content []byte) string {
-	if tree == nil {
-		return string(content)
-	}
-	root := tree.RootNode()
-	var sb strings.Builder
-	skeletonRustNode(root, content, &sb)
-	return sb.String()
+	return renderSkeleton(tree, content, func(k skeleton, n *sitter.Node) string { return k.rust(n) })
 }
 
-func skeletonRustNode(node *sitter.Node, content []byte, sb *strings.Builder) {
-	if node == nil {
-		return
-	}
-	nodeType := node.Type()
-
-	switch nodeType {
-	case "source_file":
-		for i := 0; i < int(node.ChildCount()); i++ {
-			child := node.Child(i)
-			if child == nil {
-				continue
-			}
-			skeletonRustNode(child, content, sb)
-		}
-		return
+func (k skeleton) rust(n *sitter.Node) string {
+	switch n.Type() {
 	case "function_item":
-		body := node.ChildByFieldName("body")
-		if body != nil {
-			sig := strings.TrimRight(string(content[node.StartByte():body.StartByte()]), " \t")
-			sb.WriteString(sig)
-			sb.WriteString("{ ... }\n\n")
-			return
+		if body := n.ChildByFieldName("body"); body != nil {
+			return k.fn(n, body)
 		}
-	case "impl_item":
-		body := node.ChildByFieldName("body")
-		if body != nil {
-			header := strings.TrimRight(string(content[node.StartByte():body.StartByte()]), " \t")
-			sb.WriteString(header)
-			sb.WriteString("{\n")
-			for i := 0; i < int(body.ChildCount()); i++ {
-				child := body.Child(i)
-				if child == nil {
-					continue
-				}
-				if child.Type() == "function_item" {
-					methBody := child.ChildByFieldName("body")
-					if methBody != nil {
-						methSig := strings.TrimRight(string(content[child.StartByte():methBody.StartByte()]), " \t")
-						sb.WriteString("    ")
-						sb.WriteString(methSig)
-						sb.WriteString("{ ... }\n")
-						continue
-					}
-				}
-				sb.WriteString("    ")
-				sb.WriteString(string(content[child.StartByte():child.EndByte()]))
-				sb.WriteString("\n")
-			}
-			sb.WriteString("}\n\n")
-			return
+	case "impl_item", "trait_item", "mod_item":
+		if body := n.ChildByFieldName("body"); body != nil && body.Type() == "declaration_list" {
+			return k.block(n, body, k.rust)
 		}
-	case "line_comment", "block_comment":
-		sb.WriteString(string(content[node.StartByte():node.EndByte()]))
-		sb.WriteString("\n")
-		return
 	}
-
-	sb.WriteString(string(content[node.StartByte():node.EndByte()]))
-	sb.WriteString("\n")
+	return k.text(n)
 }
