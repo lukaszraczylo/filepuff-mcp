@@ -518,3 +518,188 @@ end
 		t.Error("expected to find a struct symbol")
 	}
 }
+
+// symbolSet maps "kind name" to the 1-based line of each extracted symbol.
+func symbolSet(t *testing.T, filename, content string) map[string]int {
+	t.Helper()
+	r := NewRegistry()
+	defer r.Close()
+	res, err := r.Parse(context.Background(), filename, []byte(content))
+	if err != nil {
+		t.Fatalf("parse %s: %v", filename, err)
+	}
+	if len(res.Errors) > 0 {
+		t.Fatalf("syntax errors in %s: %+v", filename, res.Errors)
+	}
+	got := map[string]int{}
+	for _, s := range ExtractSymbols(res.Tree, []byte(content), res.Language, filename) {
+		got[string(s.Kind)+" "+s.Name] = s.Location.Line
+	}
+	return got
+}
+
+func TestExtractSymbols_Audit(t *testing.T) {
+	tests := []struct {
+		name     string
+		filename string
+		content  string
+		want     []string
+		absent   []string
+	}{
+		{
+			name:     "elixir def defp defmacro",
+			filename: "m.ex",
+			content: `defmodule M do
+  def foo(a), do: a
+  defp bar(a) when a > 1 do a end
+  def baz, do: 1
+  defmacro mm(x), do: x
+end
+`,
+			want: []string{"module M", "function foo", "function bar (private)", "function baz", "function mm (macro)"},
+		},
+		{
+			name:     "go grouped types alias and interface methods",
+			filename: "a.go",
+			content: `package a
+
+type (
+	A struct{ X int }
+	B interface {
+		M() int
+		N(x int)
+	}
+	C = A
+)
+`,
+			want: []string{"struct A", "interface B", "type C", "method (B).M", "method (B).N"},
+		},
+		{
+			name:     "go generic receivers",
+			filename: "g.go",
+			content: `package a
+
+func (s *S[T]) Push() {}
+func (s S[K, V]) Get() {}
+func (S[T]) Z() {}
+`,
+			want: []string{"method (S).Push", "method (S).Get", "method (S).Z"},
+		},
+		{
+			name:     "typescript declarations",
+			filename: "c.ts",
+			content: `abstract class A { m() {} abstract am(): void }
+enum E { X }
+namespace N { export function f() {} }
+declare function df(x: number): void;
+const arrow = (x: number) => x;
+const { a, b: c } = obj;
+interface I { m(x: number): void }
+function outer() { const local = 1 }
+const holder = () => { const inner = 2 }
+`,
+			want: []string{
+				"class A", "method A.m", "method A.am", "enum E", "module N", "function f",
+				"function df", "function arrow", "variable a", "variable c",
+				"interface I", "method I.m", "function holder",
+			},
+			absent: []string{"variable local", "variable inner", "variable obj"},
+		},
+		{
+			name:     "tsx parses jsx",
+			filename: "c.tsx",
+			content: `export function App(): JSX.Element {
+  return <div className="x">{1}</div>
+}
+`,
+			want: []string{"function App"},
+		},
+		{
+			name:     "vue script block",
+			filename: "h.vue",
+			content: `<template><div>{{ x }}</div></template>
+<script lang="ts">
+function helper(a: number): number { return a }
+</script>
+`,
+			want: []string{"function helper"},
+		},
+		{
+			name:     "python decorated methods",
+			filename: "d.py",
+			content: `class A:
+    @property
+    def p(self): pass
+    def m(self): pass
+`,
+			want: []string{"method p", "method m"},
+		},
+		{
+			name:     "c definitions not references",
+			filename: "e.c",
+			content: `struct S { int x; };
+struct S *make(struct S *p);
+enum Color { RED };
+union U { int a; };
+typedef unsigned int uint;
+`,
+			want:   []string{"struct S", "enum Color", "struct U", "type uint", "function make"},
+			absent: []string{},
+		},
+		{
+			name:     "cpp namespace prototypes enum class using",
+			filename: "f.cpp",
+			content: `namespace ns { class C { public: void proto(); }; }
+enum class EC { A };
+using Alias = int;
+`,
+			want: []string{"module ns", "class C", "method C::proto", "enum EC", "type Alias"},
+		},
+		{
+			name:     "rust impl methods and union",
+			filename: "g.rs",
+			content: `union U { a: u32 }
+impl S { fn m(&self) {} }
+trait Tr { fn req(&self); }
+fn free() {}
+`,
+			want: []string{"struct U", "method m", "method req", "function free"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := symbolSet(t, tt.filename, tt.content)
+			for _, w := range tt.want {
+				if _, ok := got[w]; !ok {
+					t.Errorf("missing symbol %q in %v", w, got)
+				}
+			}
+			for _, a := range tt.absent {
+				if _, ok := got[a]; ok {
+					t.Errorf("unexpected symbol %q in %v", a, got)
+				}
+			}
+		})
+	}
+}
+
+func TestExtractSymbols_CStructReferencesNotSymbols(t *testing.T) {
+	got := symbolSet(t, "e.c", "struct S { int x; };\nvoid f(struct S *a) { struct S b; }\n")
+	count := 0
+	for k := range got {
+		if k == "struct S" {
+			count++
+		}
+	}
+	if len(got) != 2 || count != 1 {
+		t.Errorf("want only the S definition and f, got %v", got)
+	}
+}
+
+func TestExtractSymbols_VueRowsAreFilePositions(t *testing.T) {
+	got := symbolSet(t, "h.vue", "<template><p/></template>\n<script>\n\nfunction helper() {}\n</script>\n")
+	if line := got["function helper"]; line != 4 {
+		t.Errorf("helper line = %d, want 4 (got %v)", line, got)
+	}
+}

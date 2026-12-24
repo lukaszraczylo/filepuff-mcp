@@ -1,10 +1,14 @@
 package parser
 
 import (
+	"context"
 	"strings"
 
 	"github.com/lukaszraczylo/mcp-filepuff/pkg/protocol"
 	sitter "github.com/smacker/go-tree-sitter"
+	"github.com/smacker/go-tree-sitter/javascript"
+	"github.com/smacker/go-tree-sitter/typescript/tsx"
+	"github.com/smacker/go-tree-sitter/typescript/typescript"
 )
 
 // ExtractSymbols extracts symbols from a parsed tree.
@@ -31,12 +35,13 @@ func ExtractSymbols(tree *sitter.Tree, content []byte, lang protocol.Language, f
 		return extractElixirSymbols(root, content, filename)
 	case protocol.LangRust:
 		return extractRustSymbols(root, content, filename)
+	case protocol.LangVue, protocol.LangHTML:
+		return extractScriptBlockSymbols(root, content, filename)
 	default:
 		return nil
 	}
 }
 
-// extractGoSymbols extracts symbols from Go code.
 // goBodyTypes are the node types whose descendants are function-local (not
 // package-level) declarations in Go.
 var goBodyTypes = map[string]bool{"block": true, "func_literal": true}
@@ -59,6 +64,7 @@ func isNestedInBody(n *sitter.Node, bodyTypes map[string]bool) bool {
 	return false
 }
 
+// extractGoSymbols extracts symbols from Go code.
 func extractGoSymbols(root *sitter.Node, content []byte, filename string) []protocol.Symbol {
 	var symbols []protocol.Symbol
 
@@ -71,7 +77,8 @@ func extractGoSymbols(root *sitter.Node, content []byte, filename string) []prot
 		case "method_declaration":
 			symbol = extractGoMethod(n, content, filename)
 		case "type_declaration":
-			symbol = extractGoType(n, content, filename)
+			symbols = append(symbols, extractGoTypes(n, content, filename)...)
+			return true
 		case "const_declaration", "var_declaration":
 			// Skip function-local var/const; only package-level ones are symbols.
 			if isNestedInBody(n, goBodyTypes) {
@@ -120,6 +127,9 @@ func extractGoMethod(n *sitter.Node, content []byte, filename string) *protocol.
 	if receiver != nil {
 		// Find the type in the receiver
 		WalkTree(receiver, func(node *sitter.Node) bool {
+			if receiverType != "" {
+				return false
+			}
 			if node.Type() == "type_identifier" {
 				receiverType = GetNodeText(node, content)
 				return false
@@ -140,35 +150,68 @@ func extractGoMethod(n *sitter.Node, content []byte, filename string) *protocol.
 	}
 }
 
-func extractGoType(n *sitter.Node, content []byte, filename string) *protocol.Symbol {
-	// Find type_spec child
+// extractGoTypes returns a symbol per type spec and alias in a type declaration
+// (grouped declarations hold several), plus one per interface method.
+func extractGoTypes(n *sitter.Node, content []byte, filename string) []protocol.Symbol {
+	var symbols []protocol.Symbol
+	grouped := n.NamedChildCount() > 1
 	for i := 0; i < int(n.NamedChildCount()); i++ {
-		child := n.NamedChild(i)
-		if child != nil && child.Type() == "type_spec" {
-			nameNode := child.ChildByFieldName("name")
-			if nameNode == nil {
-				continue
-			}
+		spec := n.NamedChild(i)
+		if spec == nil || (spec.Type() != "type_spec" && spec.Type() != "type_alias") {
+			continue
+		}
+		nameNode := spec.ChildByFieldName("name")
+		if nameNode == nil {
+			continue
+		}
 
-			kind := protocol.SymbolType
-			typeNode := child.ChildByFieldName("type")
-			if typeNode != nil {
-				switch typeNode.Type() {
-				case "struct_type":
-					kind = protocol.SymbolStruct
-				case "interface_type":
-					kind = protocol.SymbolInterface
-				}
-			}
-
-			return &protocol.Symbol{
-				Name:     GetNodeText(nameNode, content),
-				Kind:     kind,
-				Location: NodeLocation(child, filename),
+		kind := protocol.SymbolType
+		typeNode := spec.ChildByFieldName("type")
+		if typeNode != nil && spec.Type() == "type_spec" {
+			switch typeNode.Type() {
+			case "struct_type":
+				kind = protocol.SymbolStruct
+			case "interface_type":
+				kind = protocol.SymbolInterface
 			}
 		}
+
+		name := GetNodeText(nameNode, content)
+		sym := protocol.Symbol{Name: name, Kind: kind, Location: NodeLocation(spec, filename)}
+		docNode := n
+		if grouped {
+			docNode = spec
+		}
+		if doc := ExtractDocComment(docNode, content, protocol.LangGo); doc != nil {
+			sym.Doc = FormatDocComment(doc)
+		}
+		symbols = append(symbols, sym)
+
+		if kind == protocol.SymbolInterface {
+			symbols = append(symbols, extractGoInterfaceMethods(typeNode, name, content, filename)...)
+		}
 	}
-	return nil
+	return symbols
+}
+
+func extractGoInterfaceMethods(iface *sitter.Node, ifaceName string, content []byte, filename string) []protocol.Symbol {
+	var symbols []protocol.Symbol
+	for i := 0; i < int(iface.NamedChildCount()); i++ {
+		elem := iface.NamedChild(i)
+		if elem == nil || (elem.Type() != "method_elem" && elem.Type() != "method_spec") {
+			continue
+		}
+		nameNode := elem.ChildByFieldName("name")
+		if nameNode == nil {
+			continue
+		}
+		symbols = append(symbols, protocol.Symbol{
+			Name:     "(" + ifaceName + ")." + GetNodeText(nameNode, content),
+			Kind:     protocol.SymbolMethod,
+			Location: NodeLocation(elem, filename),
+		})
+	}
+	return symbols
 }
 
 func extractGoVarConst(n *sitter.Node, content []byte, filename string) []protocol.Symbol {
@@ -213,10 +256,16 @@ func extractJSSymbols(root *sitter.Node, content []byte, filename string) []prot
 		switch n.Type() {
 		case "function_declaration":
 			symbol = extractJSFunction(n, content, filename)
-		case "class_declaration":
+		case "class_declaration", "abstract_class_declaration":
 			symbol = extractJSClass(n, content, filename)
-		case "method_definition":
+		case "method_definition", "abstract_method_signature", "method_signature":
 			symbol = extractJSMethod(n, content, filename)
+		case "function_signature":
+			symbol = extractJSFunction(n, content, filename)
+		case "enum_declaration":
+			symbol = extractJSNamed(n, content, filename, protocol.SymbolEnum)
+		case "internal_module", "module":
+			symbol = extractJSNamed(n, content, filename, protocol.SymbolModule)
 		case "lexical_declaration", "variable_declaration":
 			// Skip function-local let/const/var; only module/top-level ones
 			// (including `export const`) are symbols.
@@ -271,7 +320,7 @@ func extractJSClass(n *sitter.Node, content []byte, filename string) *protocol.S
 	}
 }
 
-func extractJSMethod(n *sitter.Node, content []byte, filename string) *protocol.Symbol {
+func extractJSNamed(n *sitter.Node, content []byte, filename string, kind protocol.SymbolKind) *protocol.Symbol {
 	nameNode := n.ChildByFieldName("name")
 	if nameNode == nil {
 		return nil
@@ -279,27 +328,103 @@ func extractJSMethod(n *sitter.Node, content []byte, filename string) *protocol.
 
 	return &protocol.Symbol{
 		Name:     GetNodeText(nameNode, content),
+		Kind:     kind,
+		Location: NodeLocation(n, filename),
+	}
+}
+
+// enclosingJSTypeName returns the name of the class or interface that declares n,
+// or "" for object-literal methods and anonymous classes.
+func enclosingJSTypeName(n *sitter.Node, content []byte) string {
+	for p := n.Parent(); p != nil; p = p.Parent() {
+		switch p.Type() {
+		case "class_declaration", "abstract_class_declaration", "interface_declaration":
+			if name := p.ChildByFieldName("name"); name != nil {
+				return GetNodeText(name, content)
+			}
+			return ""
+		case "class", "object":
+			return ""
+		}
+	}
+	return ""
+}
+
+func extractJSMethod(n *sitter.Node, content []byte, filename string) *protocol.Symbol {
+	nameNode := n.ChildByFieldName("name")
+	if nameNode == nil {
+		return nil
+	}
+
+	name := GetNodeText(nameNode, content)
+	if owner := enclosingJSTypeName(n, content); owner != "" {
+		name = owner + "." + name
+	}
+
+	return &protocol.Symbol{
+		Name:     name,
 		Kind:     protocol.SymbolMethod,
 		Location: NodeLocation(n, filename),
 	}
 }
 
+// jsBindingNames returns the identifier nodes bound by a declarator name, which
+// is a plain identifier or an object/array destructuring pattern.
+func jsBindingNames(n *sitter.Node) []*sitter.Node {
+	switch n.Type() {
+	case "identifier", "shorthand_property_identifier_pattern":
+		return []*sitter.Node{n}
+	case "pair_pattern":
+		if v := n.ChildByFieldName("value"); v != nil {
+			return jsBindingNames(v)
+		}
+	case "object_assignment_pattern", "assignment_pattern":
+		if l := n.ChildByFieldName("left"); l != nil {
+			return jsBindingNames(l)
+		}
+	case "object_pattern", "array_pattern", "rest_pattern":
+		var ids []*sitter.Node
+		for i := 0; i < int(n.NamedChildCount()); i++ {
+			if c := n.NamedChild(i); c != nil {
+				ids = append(ids, jsBindingNames(c)...)
+			}
+		}
+		return ids
+	}
+	return nil
+}
+
+// jsFunctionValues are initializer node types that make a variable a function.
+var jsFunctionValues = map[string]bool{
+	"arrow_function": true, "function_expression": true, "function": true,
+	"generator_function": true,
+}
+
 func extractJSVariable(n *sitter.Node, content []byte, filename string) []protocol.Symbol {
 	var symbols []protocol.Symbol
 
-	WalkTree(n, func(node *sitter.Node) bool {
-		if node.Type() == "variable_declarator" {
-			nameNode := node.ChildByFieldName("name")
-			if nameNode != nil {
-				symbols = append(symbols, protocol.Symbol{
-					Name:     GetNodeText(nameNode, content),
-					Kind:     protocol.SymbolVariable,
-					Location: NodeLocation(node, filename),
-				})
-			}
+	// Only direct declarators: a nested walk would surface function-local bindings.
+	for i := 0; i < int(n.NamedChildCount()); i++ {
+		node := n.NamedChild(i)
+		if node == nil || node.Type() != "variable_declarator" {
+			continue
 		}
-		return true
-	})
+		nameNode := node.ChildByFieldName("name")
+		if nameNode == nil {
+			continue
+		}
+		kind := protocol.SymbolVariable
+		if value := node.ChildByFieldName("value"); value != nil && jsFunctionValues[value.Type()] {
+			kind = protocol.SymbolFunction
+		}
+		for _, id := range jsBindingNames(nameNode) {
+			symbols = append(symbols, protocol.Symbol{
+				Name:     GetNodeText(id, content),
+				Kind:     kind,
+				Location: NodeLocation(node, filename),
+			})
+		}
+	}
 
 	return symbols
 }
@@ -366,6 +491,9 @@ func extractPythonFunction(n *sitter.Node, content []byte, filename string) *pro
 	// Check if this is a method (inside a class)
 	parent := n.Parent()
 	kind := protocol.SymbolFunction
+	if parent != nil && parent.Type() == "decorated_definition" {
+		parent = parent.Parent()
+	}
 	if parent != nil && parent.Type() == "block" {
 		grandparent := parent.Parent()
 		if grandparent != nil && grandparent.Type() == "class_definition" {
@@ -403,11 +531,26 @@ func extractCSymbols(root *sitter.Node, content []byte, filename string) []proto
 		switch n.Type() {
 		case "function_definition":
 			symbol = extractCFunction(n, content, filename)
-		case "struct_specifier":
-			symbol = extractCStruct(n, content, filename)
+		case "struct_specifier", "union_specifier":
+			// Without a body this is a type reference (struct S *p), not a declaration.
+			if n.ChildByFieldName("body") != nil {
+				symbol = extractCStruct(n, content, filename)
+			}
 		case "class_specifier":
-			symbol = extractCppClass(n, content, filename)
-		case "declaration":
+			if n.ChildByFieldName("body") != nil {
+				symbol = extractCppClass(n, content, filename)
+			}
+		case "enum_specifier":
+			if n.ChildByFieldName("body") != nil {
+				symbol = extractCNamed(n, content, filename, protocol.SymbolEnum)
+			}
+		case "namespace_definition":
+			symbol = extractCNamed(n, content, filename, protocol.SymbolModule)
+		case "alias_declaration":
+			symbol = extractCNamed(n, content, filename, protocol.SymbolType)
+		case "type_definition":
+			symbol = extractCTypedef(n, content, filename)
+		case "declaration", "field_declaration":
 			// Could be function declaration or variable
 			if hasFunctionDeclarator(n) {
 				symbol = extractCFunctionDecl(n, content, filename)
@@ -436,7 +579,7 @@ func cDeclaratorName(declarator *sitter.Node, content []byte) string {
 	node := declarator
 	for node != nil {
 		switch node.Type() {
-		case "identifier", "field_identifier", "qualified_identifier",
+		case "identifier", "field_identifier", "type_identifier", "qualified_identifier",
 			"destructor_name", "operator_name":
 			return GetNodeText(node, content)
 		}
@@ -486,6 +629,36 @@ func extractCFunction(n *sitter.Node, content []byte, filename string) *protocol
 	return &protocol.Symbol{
 		Name:     name,
 		Kind:     kind,
+		Location: NodeLocation(n, filename),
+	}
+}
+
+func extractCNamed(n *sitter.Node, content []byte, filename string, kind protocol.SymbolKind) *protocol.Symbol {
+	nameNode := n.ChildByFieldName("name")
+	if nameNode == nil {
+		return nil
+	}
+
+	return &protocol.Symbol{
+		Name:     GetNodeText(nameNode, content),
+		Kind:     kind,
+		Location: NodeLocation(n, filename),
+	}
+}
+
+func extractCTypedef(n *sitter.Node, content []byte, filename string) *protocol.Symbol {
+	declarator := n.ChildByFieldName("declarator")
+	if declarator == nil {
+		return nil
+	}
+	name := cDeclaratorName(declarator, content)
+	if name == "" {
+		return nil
+	}
+
+	return &protocol.Symbol{
+		Name:     name,
+		Kind:     protocol.SymbolType,
 		Location: NodeLocation(n, filename),
 	}
 }
@@ -648,6 +821,25 @@ func extractElixirModule(n *sitter.Node, content []byte, filename string) *proto
 	}
 }
 
+// elixirDefinition returns the head of a def/defmacro call: the first named child
+// of its arguments node, e.g. the call `foo(a)` in `def foo(a), do: a`.
+func elixirDefinition(n *sitter.Node) *sitter.Node {
+	args := n.NamedChild(1)
+	if args == nil {
+		return nil
+	}
+	head := args
+	if args.Type() == "arguments" {
+		head = args.NamedChild(0)
+	}
+	if head != nil && head.Type() == "binary_operator" {
+		if left := head.ChildByFieldName("left"); left != nil {
+			return left
+		}
+	}
+	return head
+}
+
 // extractElixirFunction extracts a function definition.
 func extractElixirFunction(n *sitter.Node, content []byte, filename string, isPrivate bool) *protocol.Symbol {
 	// def function_name(args) do ... end
@@ -656,8 +848,7 @@ func extractElixirFunction(n *sitter.Node, content []byte, filename string, isPr
 		return nil
 	}
 
-	// Second child contains the function definition
-	funcDef := n.NamedChild(1)
+	funcDef := elixirDefinition(n)
 	if funcDef == nil {
 		return nil
 	}
@@ -720,7 +911,7 @@ func extractElixirMacro(n *sitter.Node, content []byte, filename string) *protoc
 		return nil
 	}
 
-	funcDef := n.NamedChild(1)
+	funcDef := elixirDefinition(n)
 	if funcDef == nil {
 		return nil
 	}
@@ -836,16 +1027,20 @@ func extractRustSymbols(root *sitter.Node, content []byte, filename string) []pr
 		var symbol *protocol.Symbol
 
 		switch n.Type() {
-		case "function_item":
+		case "function_item", "function_signature_item":
 			nameNode := n.ChildByFieldName("name")
 			if nameNode != nil {
+				kind := protocol.SymbolFunction
+				if isRustAssociatedFn(n) {
+					kind = protocol.SymbolMethod
+				}
 				symbol = &protocol.Symbol{
 					Name:     GetNodeText(nameNode, content),
-					Kind:     protocol.SymbolFunction,
+					Kind:     kind,
 					Location: NodeLocation(n, filename),
 				}
 			}
-		case "struct_item":
+		case "struct_item", "union_item":
 			nameNode := n.ChildByFieldName("name")
 			if nameNode != nil {
 				symbol = &protocol.Symbol{
@@ -932,6 +1127,16 @@ func extractRustSymbols(root *sitter.Node, content []byte, filename string) []pr
 	})
 
 	return symbols
+}
+
+// isRustAssociatedFn reports whether n is declared directly in an impl or trait body.
+func isRustAssociatedFn(n *sitter.Node) bool {
+	body := n.Parent()
+	if body == nil || body.Type() != "declaration_list" {
+		return false
+	}
+	owner := body.Parent()
+	return owner != nil && (owner.Type() == "impl_item" || owner.Type() == "trait_item")
 }
 
 // extractRustImpl extracts an impl block symbol from Rust code.
@@ -1090,4 +1295,79 @@ func FindSymbolRange(tree *sitter.Tree, content []byte, filename, symbolName str
 		return 0, 0, false
 	}
 	return candidates[0].StartLine, candidates[0].EndLine, true
+}
+
+// extractScriptBlockSymbols parses each <script> block of an HTML/Vue document
+// with the JS or TS grammar. The parsed buffer keeps the document layout (all
+// other bytes blanked) so symbol rows and columns are file positions.
+func extractScriptBlockSymbols(root *sitter.Node, content []byte, filename string) []protocol.Symbol {
+	var symbols []protocol.Symbol
+
+	WalkTree(root, func(n *sitter.Node) bool {
+		if n.Type() != "script_element" {
+			return true
+		}
+		symbols = append(symbols, extractScriptElementSymbols(n, content, filename)...)
+		return false
+	})
+
+	return symbols
+}
+
+func extractScriptElementSymbols(script *sitter.Node, content []byte, filename string) []protocol.Symbol {
+	var raw *sitter.Node
+	grammar := javascript.GetLanguage()
+	for i := 0; i < int(script.NamedChildCount()); i++ {
+		child := script.NamedChild(i)
+		switch child.Type() {
+		case "raw_text":
+			raw = child
+		case "start_tag":
+			switch scriptLangAttr(child, content) {
+			case "ts", "typescript":
+				grammar = typescript.GetLanguage()
+			case "tsx":
+				grammar = tsx.GetLanguage()
+			}
+		}
+	}
+	if raw == nil {
+		return nil
+	}
+
+	masked := make([]byte, len(content))
+	for i, b := range content {
+		if b == '\n' || b == '\r' {
+			masked[i] = b
+		} else {
+			masked[i] = ' '
+		}
+	}
+	copy(masked[raw.StartByte():raw.EndByte()], content[raw.StartByte():raw.EndByte()])
+
+	p := sitter.NewParser()
+	defer p.Close()
+	p.SetLanguage(grammar)
+	tree, err := p.ParseCtx(context.Background(), nil, masked)
+	if err != nil || tree == nil {
+		return nil
+	}
+	defer tree.Close()
+
+	return extractJSSymbols(tree.RootNode(), masked, filename)
+}
+
+// scriptLangAttr returns the value of the lang attribute of a start tag, or "".
+func scriptLangAttr(startTag *sitter.Node, content []byte) string {
+	for i := 0; i < int(startTag.NamedChildCount()); i++ {
+		attr := startTag.NamedChild(i)
+		if attr.Type() != "attribute" || attr.NamedChildCount() < 2 {
+			continue
+		}
+		if GetNodeText(attr.NamedChild(0), content) != "lang" {
+			continue
+		}
+		return strings.Trim(GetNodeText(attr.NamedChild(1), content), `"'`)
+	}
+	return ""
 }

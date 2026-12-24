@@ -4,6 +4,8 @@ package parser
 import (
 	"context"
 	"fmt"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -19,6 +21,7 @@ import (
 	"github.com/smacker/go-tree-sitter/javascript"
 	"github.com/smacker/go-tree-sitter/python"
 	"github.com/smacker/go-tree-sitter/rust"
+	"github.com/smacker/go-tree-sitter/typescript/tsx"
 	"github.com/smacker/go-tree-sitter/typescript/typescript"
 
 	"github.com/lukaszraczylo/mcp-filepuff/pkg/errors"
@@ -27,6 +30,10 @@ import (
 
 // maxFileSize is the default maximum file size we'll parse (10MB).
 const maxFileSize = 10 * 1024 * 1024
+
+// langTSX is an internal grammar key: TSX files report LangTypeScript but need
+// the TSX grammar, which accepts JSX.
+const langTSX protocol.Language = "tsx"
 
 // Registry manages Tree-sitter parsers for different languages.
 type Registry struct {
@@ -55,6 +62,7 @@ type CachedTree struct {
 	Tree     *sitter.Tree
 	Language protocol.Language
 	Errors   []SyntaxError
+	Size     int
 }
 
 // ParseResult contains the result of parsing a file.
@@ -106,6 +114,8 @@ func getLanguage(lang protocol.Language) (*sitter.Language, error) {
 		return golang.GetLanguage(), nil
 	case protocol.LangTypeScript:
 		return typescript.GetLanguage(), nil
+	case langTSX:
+		return tsx.GetLanguage(), nil
 	case protocol.LangJavaScript:
 		return javascript.GetLanguage(), nil
 	case protocol.LangPython:
@@ -128,6 +138,21 @@ func getLanguage(lang protocol.Language) (*sitter.Language, error) {
 			WithContext("language", string(lang)).
 			WithRemediation("Supported languages: Go, TypeScript, JavaScript, Python, C, C++, HTML, Vue, Elixir, Rust")
 	}
+}
+
+// grammarKey returns the parser/cache key for a file: its language, except that
+// .tsx files use the TSX grammar.
+func grammarKey(lang protocol.Language, filename string) protocol.Language {
+	if lang == protocol.LangTypeScript && strings.EqualFold(filepath.Ext(filename), ".tsx") {
+		return langTSX
+	}
+	return lang
+}
+
+func (r *Registry) isClosed() bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.closed
 }
 
 // GetParser returns a parser for the given language.
@@ -201,9 +226,11 @@ func (r *Registry) Parse(ctx context.Context, filename string, content []byte) (
 	}
 
 	// Check cache (LRU cache is thread-safe)
-	// Include language in cache key to prevent cross-language collisions
-	hash := fmt.Sprintf("%s:%016x", string(lang), xxhash.Sum64(content))
-	if cached, ok := r.cache.Get(hash); ok && cached.Language == lang {
+	// The key holds grammar, length and hash; the length is re-checked on a hit to
+	// reject 64-bit hash collisions cheaply.
+	grammar := grammarKey(lang, filename)
+	hash := fmt.Sprintf("%s:%d:%016x", string(grammar), len(content), xxhash.Sum64(content))
+	if cached, ok := r.cache.Get(hash); ok && cached.Language == lang && cached.Size == len(content) {
 		r.cacheHits.Add(1)
 		return &ParseResult{
 			Tree:     cached.Tree,
@@ -215,7 +242,7 @@ func (r *Registry) Parse(ctx context.Context, filename string, content []byte) (
 	r.cacheMisses.Add(1)
 
 	// Get parser
-	parser, err := r.GetParser(lang)
+	parser, err := r.GetParser(grammar)
 	if err != nil {
 		return nil, err
 	}
@@ -223,11 +250,16 @@ func (r *Registry) Parse(ctx context.Context, filename string, content []byte) (
 	// Parse content - tree-sitter parsers are not thread-safe per instance,
 	// but parsers for different languages are independent.
 	// Use per-language locks to allow concurrent parsing of different languages.
-	muVal, _ := r.parserMu.LoadOrStore(lang, &sync.Mutex{})
+	muVal, _ := r.parserMu.LoadOrStore(grammar, &sync.Mutex{})
 	langMu := muVal.(*sync.Mutex)
 
 	start := time.Now()
 	langMu.Lock()
+	// Close frees parsers under this lock, so a closed registry must not parse.
+	if r.isClosed() {
+		langMu.Unlock()
+		return nil, errors.New(errors.ErrInternal, "parser registry is closed")
+	}
 	tree, err := parser.ParseCtx(ctx, nil, content)
 	langMu.Unlock()
 	duration := time.Since(start)
@@ -250,6 +282,7 @@ func (r *Registry) Parse(ctx context.Context, filename string, content []byte) (
 		Tree:     tree,
 		Language: lang,
 		Errors:   errors,
+		Size:     len(content),
 	})
 
 	return &ParseResult{
@@ -313,16 +346,21 @@ func isBinary(content []byte) bool {
 // After Close is called, the registry cannot be used for parsing.
 func (r *Registry) Close() {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-
 	// Mark as closed first to prevent new parse operations
 	r.closed = true
-
-	for _, p := range r.parsers {
-		p.Close()
-	}
+	parsers := r.parsers
 	r.parsers = make(map[protocol.Language]*sitter.Parser)
+	r.mu.Unlock()
 
-	// Purge LRU cache
+	// Wait for any in-flight Parse (it holds the grammar lock) before freeing.
+	for key, p := range parsers {
+		muVal, _ := r.parserMu.LoadOrStore(key, &sync.Mutex{})
+		mu := muVal.(*sync.Mutex)
+		mu.Lock()
+		p.Close()
+		mu.Unlock()
+	}
+
+	// Cached trees stay valid for callers that still hold them; the GC frees them.
 	r.cache.Purge()
 }

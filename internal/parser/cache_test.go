@@ -3,9 +3,13 @@ package parser
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/cespare/xxhash/v2"
+
+	"github.com/lukaszraczylo/mcp-filepuff/pkg/protocol"
 )
 
 // TestLRUCacheEviction tests that the LRU cache properly evicts old entries.
@@ -138,5 +142,139 @@ func BenchmarkCacheHitRate(b *testing.B) {
 		// Simulate realistic access pattern with cache hits
 		content := files[i%len(files)]
 		_, _ = registry.Parse(ctx, "test.go", content)
+	}
+}
+
+// TestCacheKeyRejectsLengthMismatch ensures a hit with the same hash but a
+// different content length is not served.
+func TestCacheKeyRejectsLengthMismatch(t *testing.T) {
+	r := NewRegistry()
+	defer r.Close()
+	ctx := context.Background()
+
+	content := []byte("package main\n\nfunc a() {}\n")
+	first, err := r.Parse(ctx, "a.go", content)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	key := fmt.Sprintf("%s:%d:%016x", "go", len(content), xxhash.Sum64(content))
+	cached, ok := r.cache.Get(key)
+	if !ok {
+		t.Fatalf("expected cache key %q to exist", key)
+	}
+	if cached.Size != len(content) {
+		t.Errorf("cached size = %d, want %d", cached.Size, len(content))
+	}
+
+	cached.Size++ // simulate a hash collision between different-length inputs
+	second, err := r.Parse(ctx, "a.go", content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Tree == first.Tree {
+		t.Error("cache served an entry whose length does not match the content")
+	}
+}
+
+// TestTSXUsesTSXGrammar ensures .tsx and .ts files do not share parsers or cache entries.
+func TestTSXUsesTSXGrammar(t *testing.T) {
+	r := NewRegistry()
+	defer r.Close()
+	ctx := context.Background()
+
+	content := []byte("const x = <div className=\"a\">{1}</div>;\n")
+	tsxRes, err := r.Parse(ctx, "a.tsx", content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tsxRes.Errors) != 0 {
+		t.Errorf("tsx parse reported errors: %+v", tsxRes.Errors)
+	}
+	if tsxRes.Language != protocol.LangTypeScript {
+		t.Errorf("language = %s, want typescript", tsxRes.Language)
+	}
+
+	tsRes, err := r.Parse(ctx, "a.ts", content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tsRes.Errors) == 0 {
+		t.Error("plain .ts must not accept JSX; cache shared across grammars")
+	}
+}
+
+// TestCloseWaitsForInFlightParse ensures Close does not free a parser while a
+// Parse holds it, and that Parse after Close fails instead of using freed memory.
+func TestCloseWaitsForInFlightParse(t *testing.T) {
+	r := NewRegistry()
+	ctx := context.Background()
+	if _, err := r.Parse(ctx, "a.go", []byte("package a\n")); err != nil {
+		t.Fatal(err)
+	}
+
+	muVal, _ := r.parserMu.LoadOrStore(protocol.LangGo, &sync.Mutex{})
+	mu := muVal.(*sync.Mutex)
+	mu.Lock() // stands in for an in-flight Parse
+
+	done := make(chan struct{})
+	go func() {
+		r.Close()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		t.Fatal("Close returned while a parse held the parser")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	mu.Unlock()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close did not finish after the parse released the parser")
+	}
+
+	if _, err := r.Parse(ctx, "a.go", []byte("package b\n")); err == nil {
+		t.Error("Parse after Close must fail")
+	}
+}
+
+// TestConcurrentParseAndClose is a race-detector check for Close during Parse.
+func TestConcurrentParseAndClose(t *testing.T) {
+	r := NewRegistry()
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			src := []byte(fmt.Sprintf("package a\n\nfunc f%d() {}\n", i))
+			_, _ = r.Parse(ctx, "a.go", src) // error after Close is expected
+		}(i)
+	}
+	r.Close()
+	wg.Wait()
+}
+
+// TestEvictedTreeStaysValid guards the decision not to Close evicted trees: callers
+// may still hold them, and the binding's finalizer frees them once unreachable.
+func TestEvictedTreeStaysValid(t *testing.T) {
+	r := NewRegistry()
+	defer r.Close()
+	ctx := context.Background()
+
+	first, err := r.Parse(ctx, "a.go", []byte("package first\n\nfunc keep() {}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 150; i++ {
+		if _, err := r.Parse(ctx, "a.go", []byte(fmt.Sprintf("package main\n\nfunc t%d() {}\n", i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := first.Tree.RootNode().Type(); got != "source_file" {
+		t.Errorf("evicted tree root = %q, want source_file", got)
 	}
 }
