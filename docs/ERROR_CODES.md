@@ -7,10 +7,12 @@ This document provides a comprehensive reference for all error codes that can be
 All errors in mcp-filepuff use structured error handling with the following components:
 
 - **Error Code**: A numeric identifier (1000-1999) for programmatic handling
-- **Message**: Human-readable description of the error
+- **Message**: Human-readable description of the error. Tool responses start with the code in brackets, for example `[1302] message. remediation`.
 - **Context**: Additional key-value pairs providing error context
 - **Remediation**: Suggested steps to resolve the error
 - **Cause**: Underlying error (if wrapping another error)
+
+Codes marked "reserved (not emitted yet)" are defined but no code path returns them today.
 
 ## Error Categories
 
@@ -119,6 +121,8 @@ scoop install ripgrep
 
 ### 1005 - ErrNoResults
 
+**Status**: reserved (not emitted yet).
+
 **Description**: Search completed but found no matches.
 
 **Note**: This is an informational code, not necessarily an error.
@@ -128,6 +132,8 @@ scoop install ripgrep
 ## Parser Errors (1100-1199)
 
 ### 1101 - ErrParserNotFound
+
+**Status**: reserved (not emitted yet).
 
 **Description**: No Tree-sitter parser is available for the requested language.
 
@@ -202,6 +208,8 @@ scoop install ripgrep
 
 ### 1105 - ErrInvalidSyntax
 
+**Status**: reserved (not emitted yet).
+
 **Description**: File contains syntax errors that prevent proper parsing.
 
 **Context Fields**:
@@ -260,6 +268,8 @@ Install the appropriate language server for your language.
 
 ### 1203 - ErrLSPTimeout
 
+**Status**: reserved (not emitted yet).
+
 **Description**: LSP operation exceeded timeout.
 
 **Context Fields**:
@@ -302,6 +312,8 @@ Install the appropriate language server for your language.
 
 ### 1205 - ErrNoHoverInfo
 
+**Status**: reserved (not emitted yet).
+
 **Description**: No hover information available at the requested position.
 
 **Note**: Not all positions have hover information (e.g., whitespace, keywords).
@@ -309,6 +321,8 @@ Install the appropriate language server for your language.
 ---
 
 ### 1206 - ErrNoDefinition
+
+**Status**: reserved (not emitted yet).
 
 **Description**: No definition found for the symbol at the requested position.
 
@@ -321,6 +335,8 @@ Install the appropriate language server for your language.
 
 ### 1207 - ErrNoReferences
 
+**Status**: reserved (not emitted yet).
+
 **Description**: No references found for the symbol.
 
 **Note**: A symbol may have no references if unused.
@@ -330,6 +346,8 @@ Install the appropriate language server for your language.
 ## Edit Errors (1300-1399)
 
 ### 1301 - ErrEditFailed
+
+**Status**: reserved (not emitted yet).
 
 **Description**: General edit operation failure.
 
@@ -364,6 +382,8 @@ Review the edit request and ensure all required fields are provided.
 ---
 
 ### 1303 - ErrFileNotFound
+
+**Status**: reserved (not emitted yet).
 
 **Description**: The target file does not exist.
 
@@ -477,6 +497,8 @@ Review the edit request and ensure all required fields are provided.
 
 ### 1401 - ErrInvalidQuery
 
+**Status**: reserved (not emitted yet).
+
 **Description**: The AST query is malformed.
 
 **Context Fields**:
@@ -493,6 +515,8 @@ Review query syntax. Valid patterns use:
 
 ### 1402 - ErrQueryTimeout
 
+**Status**: reserved (not emitted yet).
+
 **Description**: AST query exceeded timeout.
 
 **Context Fields**:
@@ -508,6 +532,8 @@ Review query syntax. Valid patterns use:
 
 ### 1403 - ErrNoMatches
 
+**Status**: reserved (not emitted yet).
+
 **Description**: Query executed successfully but found no matches.
 
 **Note**: Informational, not necessarily an error.
@@ -515,6 +541,8 @@ Review query syntax. Valid patterns use:
 ---
 
 ### 1404 - ErrQueryCompile
+
+**Status**: reserved (not emitted yet).
 
 **Description**: Failed to compile the query pattern.
 
@@ -527,6 +555,8 @@ Review query syntax. Valid patterns use:
 ## Config Errors (1500-1599)
 
 ### 1501 - ErrInvalidConfig
+
+**Status**: reserved (not emitted yet).
 
 **Description**: Configuration file or value is invalid.
 
@@ -559,6 +589,8 @@ Review `.mcp-filepuff.json` configuration file syntax and values.
 
 ### 1503 - ErrWorkspaceNotSet
 
+**Status**: reserved (not emitted yet).
+
 **Description**: Workspace root is not configured.
 
 **Remediation**:
@@ -587,6 +619,8 @@ mcp-filepuff -workspace /path/to/workspace
 
 ### 1901 - ErrCacheFailed
 
+**Status**: reserved (not emitted yet).
+
 **Description**: Cache operation failed.
 
 **Context Fields**:
@@ -596,6 +630,8 @@ mcp-filepuff -workspace /path/to/workspace
 ---
 
 ### 1902 - ErrConcurrency
+
+**Status**: reserved (not emitted yet).
 
 **Description**: Concurrency-related error (race condition, deadlock).
 

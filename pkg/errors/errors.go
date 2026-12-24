@@ -2,9 +2,12 @@
 package errors
 
 import (
+	stderrors "errors"
 	"fmt"
 	"runtime"
 	"strings"
+
+	"github.com/lukaszraczylo/mcp-filepuff/internal/util"
 )
 
 // ErrorCode represents a specific error condition.
@@ -123,23 +126,23 @@ func (e *StructuredError) WithRemediation(msg string) *StructuredError {
 // UserMessage returns a user-safe error message without internal details.
 // This should be used for API responses to avoid leaking implementation details.
 func (e *StructuredError) UserMessage() string {
-	// Return only the message and remediation, no stack trace, no cause details
+	// Code first so clients can branch on it; no stack, context or cause.
 	if e.Remediation != "" {
-		return fmt.Sprintf("%s. %s", e.Message, e.Remediation)
+		return fmt.Sprintf("[%d] %s. %s", e.Code, e.Message, e.Remediation)
 	}
-	return e.Message
+	return fmt.Sprintf("[%d] %s", e.Code, e.Message)
 }
 
 // SanitizeError returns a user-safe error message from any error.
-// For StructuredError, it returns UserMessage().
+// For a StructuredError anywhere in the chain, it returns UserMessage().
 // For other errors, it returns a generic message to avoid leaking internals.
 func SanitizeError(err error) string {
 	if err == nil {
 		return ""
 	}
 
-	// Check if it's a StructuredError
-	if se, ok := err.(*StructuredError); ok {
+	var se *StructuredError
+	if stderrors.As(err, &se) {
 		return se.UserMessage()
 	}
 
@@ -150,7 +153,7 @@ func SanitizeError(err error) string {
 	// Truncate very long messages that might contain stack traces
 	const maxLen = 200
 	if len(msg) > maxLen {
-		msg = msg[:maxLen] + "..."
+		msg = msg[:util.RuneBoundary(msg, maxLen)] + "..."
 	}
 
 	return msg
@@ -179,11 +182,8 @@ func Wrap(code ErrorCode, message string, cause error) *StructuredError {
 
 // Is checks if an error matches the given error code.
 func Is(err error, code ErrorCode) bool {
-	if err == nil {
-		return false
-	}
-
-	if se, ok := err.(*StructuredError); ok {
+	var se *StructuredError
+	if stderrors.As(err, &se) {
 		return se.Code == code
 	}
 
@@ -192,11 +192,8 @@ func Is(err error, code ErrorCode) bool {
 
 // GetCode extracts the error code from an error, or returns 0 if not a structured error.
 func GetCode(err error) ErrorCode {
-	if err == nil {
-		return 0
-	}
-
-	if se, ok := err.(*StructuredError); ok {
+	var se *StructuredError
+	if stderrors.As(err, &se) {
 		return se.Code
 	}
 
