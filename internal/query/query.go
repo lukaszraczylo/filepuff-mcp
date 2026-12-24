@@ -2,10 +2,10 @@
 package query
 
 import (
-	"context"
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/lukaszraczylo/mcp-filepuff/internal/parser"
 	"github.com/lukaszraczylo/mcp-filepuff/internal/util"
@@ -36,6 +36,8 @@ type MatchResult struct {
 	File     string
 	Text     string
 	Location protocol.Location
+	// Heuristic is true when the keyword fallback matched instead of structural matching.
+	Heuristic bool
 }
 
 // CapturedNode represents a captured node or nodes.
@@ -67,14 +69,22 @@ type ParsedPattern struct {
 	Captures []Capture
 }
 
+var (
+	patternMultiRe    = regexp.MustCompile(`\$\$\$([A-Za-z_][A-Za-z0-9_]*)`)
+	patternWildcardRe = regexp.MustCompile(`\$_`)
+	patternSingleRe   = regexp.MustCompile(`\$([A-Za-z_][A-Za-z0-9_]*)`)
+)
+
 // Matcher performs AST pattern matching.
 type Matcher struct {
 	registry *parser.Registry
+	patterns map[string]*structPattern
+	mu       sync.Mutex
 }
 
 // NewMatcher creates a new pattern matcher.
 func NewMatcher(registry *parser.Registry) *Matcher {
-	return &Matcher{registry: registry}
+	return &Matcher{registry: registry, patterns: make(map[string]*structPattern)}
 }
 
 // ParsePattern parses a pattern string and extracts captures.
@@ -89,12 +99,9 @@ func ParsePattern(pattern string) (*ParsedPattern, error) {
 
 	// Find all captures: $$$ (multi), $_ (wildcard), $NAME (single)
 	// Order matters: check $$$ first
-	multiRe := regexp.MustCompile(`\$\$\$([A-Za-z_][A-Za-z0-9_]*)`)
-	wildcardRe := regexp.MustCompile(`\$_`)
-	singleRe := regexp.MustCompile(`\$([A-Za-z_][A-Za-z0-9_]*)`)
 
 	// Extract multi-node captures ($$$NAME)
-	for _, match := range multiRe.FindAllStringSubmatchIndex(pattern, -1) {
+	for _, match := range patternMultiRe.FindAllStringSubmatchIndex(pattern, -1) {
 		name := pattern[match[2]:match[3]]
 		captures = append(captures, Capture{
 			Name:     name,
@@ -104,13 +111,13 @@ func ParsePattern(pattern string) (*ParsedPattern, error) {
 	}
 
 	// Replace multi-captures with placeholder identifiers
-	template = multiRe.ReplaceAllStringFunc(template, func(s string) string {
+	template = patternMultiRe.ReplaceAllStringFunc(template, func(s string) string {
 		captureID++
 		return fmt.Sprintf("__multi_%d__", captureID)
 	})
 
 	// Extract wildcards ($_)
-	for _, match := range wildcardRe.FindAllStringIndex(pattern, -1) {
+	for _, match := range patternWildcardRe.FindAllStringIndex(pattern, -1) {
 		captures = append(captures, Capture{
 			Name:     "_",
 			Type:     CaptureWildcard,
@@ -119,7 +126,7 @@ func ParsePattern(pattern string) (*ParsedPattern, error) {
 	}
 
 	// Replace wildcards with placeholder identifiers
-	template = wildcardRe.ReplaceAllStringFunc(template, func(s string) string {
+	template = patternWildcardRe.ReplaceAllStringFunc(template, func(s string) string {
 		captureID++
 		return fmt.Sprintf("__wild_%d__", captureID)
 	})
@@ -127,7 +134,7 @@ func ParsePattern(pattern string) (*ParsedPattern, error) {
 	// Extract single-node captures ($NAME) - exclude those that are part of $$$NAME
 	// Check which $NAME patterns are not preceded by $$
 	remaining := template
-	for _, match := range singleRe.FindAllStringSubmatchIndex(remaining, -1) {
+	for _, match := range patternSingleRe.FindAllStringSubmatchIndex(remaining, -1) {
 		name := remaining[match[2]:match[3]]
 		// Skip if this looks like our placeholder
 		if strings.HasPrefix(name, "_multi_") || strings.HasPrefix(name, "_wild_") {
@@ -141,7 +148,7 @@ func ParsePattern(pattern string) (*ParsedPattern, error) {
 	}
 
 	// Replace single captures with placeholder identifiers
-	template = singleRe.ReplaceAllStringFunc(template, func(s string) string {
+	template = patternSingleRe.ReplaceAllStringFunc(template, func(s string) string {
 		name := strings.TrimPrefix(s, "$")
 		if strings.HasPrefix(name, "_multi_") || strings.HasPrefix(name, "_wild_") {
 			return s // keep our placeholders as is
@@ -155,126 +162,6 @@ func ParsePattern(pattern string) (*ParsedPattern, error) {
 		Captures: captures,
 		Template: template,
 	}, nil
-}
-
-// Match executes a query against a parsed tree.
-func (m *Matcher) Match(ctx context.Context, query *ASTQuery, tree *sitter.Tree, content []byte, filename string) ([]MatchResult, error) {
-	if query.Pattern == "" {
-		return nil, fmt.Errorf("query pattern is required")
-	}
-
-	lang := protocol.Language(query.Language)
-	if lang == "" || lang == protocol.LangUnknown {
-		return nil, fmt.Errorf("valid language is required")
-	}
-
-	// Parse the pattern
-	parsed, err := ParsePattern(query.Pattern)
-	if err != nil {
-		return nil, fmt.Errorf("invalid pattern: %w", err)
-	}
-
-	var results []MatchResult
-
-	// Walk the tree and find matches
-	root := tree.RootNode()
-	if root == nil {
-		return results, nil
-	}
-
-	parser.WalkTree(root, func(n *sitter.Node) bool {
-		// Check for context cancellation
-		select {
-		case <-ctx.Done():
-			return false
-		default:
-		}
-
-		// Try to match this node against the pattern
-		if matched, captures := matchNode(n, parsed, content); matched {
-			// Apply filters
-			if !passesFilters(n, query.Filters, content) {
-				return true // continue walking
-			}
-
-			startPoint := n.StartPoint()
-			results = append(results, MatchResult{
-				Node:     n,
-				Captures: captures,
-				File:     filename,
-				Location: protocol.Location{
-					Line:   int(startPoint.Row) + 1,
-					Column: int(startPoint.Column) + 1,
-				},
-				Text: parser.GetNodeText(n, content),
-			})
-		}
-
-		return true
-	})
-
-	return results, nil
-}
-
-// matchNode attempts to match a node against a parsed pattern.
-// This is a simplified matcher that looks for structural similarity.
-func matchNode(node *sitter.Node, pattern *ParsedPattern, content []byte) (bool, map[string]CapturedNode) {
-	if node == nil {
-		return false, nil
-	}
-
-	captures := make(map[string]CapturedNode)
-
-	// Use pattern keyword matching as a heuristic to find matching nodes
-	// A full implementation would parse both pattern and node and compare AST structure
-	matched := matchPatternHeuristic(node, pattern, content, captures)
-
-	return matched, captures
-}
-
-// matchPatternHeuristic uses heuristics to match patterns.
-// This is a simplified implementation that matches based on node type and structure.
-func matchPatternHeuristic(node *sitter.Node, pattern *ParsedPattern, content []byte, captures map[string]CapturedNode) bool {
-	patternLower := strings.ToLower(pattern.Original)
-	nodeType := node.Type()
-
-	// Match function patterns
-	if strings.Contains(patternLower, "func ") || strings.Contains(patternLower, "function ") {
-		if nodeType != "function_declaration" && nodeType != "method_declaration" && nodeType != "function_definition" {
-			return false
-		}
-		extractFunctionCaptures(node, pattern.Captures, content, captures)
-		return true
-	}
-
-	// Match class patterns
-	if strings.Contains(patternLower, "class ") {
-		if nodeType != "class_declaration" && nodeType != "class_definition" {
-			return false
-		}
-		extractClassCaptures(node, pattern.Captures, content, captures)
-		return true
-	}
-
-	// Match struct patterns (Go, C, C++)
-	if (strings.Contains(patternLower, "struct ") || strings.Contains(patternLower, "type ")) && strings.Contains(patternLower, "struct") {
-		if nodeType != "type_declaration" && nodeType != "struct_specifier" {
-			return false
-		}
-		extractStructCaptures(node, pattern.Captures, content, captures)
-		return true
-	}
-
-	// Match interface patterns (Go, TypeScript)
-	if strings.Contains(patternLower, "interface ") {
-		if nodeType != "interface_declaration" && nodeType != "type_declaration" {
-			return false
-		}
-		extractInterfaceCaptures(node, pattern.Captures, content, captures)
-		return true
-	}
-
-	return false
 }
 
 // extractFunctionCaptures extracts captures from a function node.
@@ -351,20 +238,7 @@ func extractStructCaptures(node *sitter.Node, capturesDef []Capture, content []b
 	for _, cap := range capturesDef {
 		switch cap.Name {
 		case "NAME", "name":
-			// For Go type_declaration, we need to look at the type_spec child
-			if node.Type() == "type_declaration" {
-				for i := 0; i < int(node.NamedChildCount()); i++ {
-					child := node.NamedChild(i)
-					if child != nil && child.Type() == "type_spec" {
-						if nameNode := child.ChildByFieldName("name"); nameNode != nil {
-							captures[cap.Name] = CapturedNode{
-								Nodes: []*sitter.Node{nameNode},
-								Text:  parser.GetNodeText(nameNode, content),
-							}
-						}
-					}
-				}
-			} else if nameNode := node.ChildByFieldName("name"); nameNode != nil {
+			if nameNode := nodeNameNode(node); nameNode != nil {
 				captures[cap.Name] = CapturedNode{
 					Nodes: []*sitter.Node{nameNode},
 					Text:  parser.GetNodeText(nameNode, content),
@@ -403,54 +277,6 @@ func extractInterfaceCaptures(node *sitter.Node, capturesDef []Capture, content 
 	}
 }
 
-// passesFilters checks if a node passes all the specified filters.
-func passesFilters(node *sitter.Node, filters QueryFilters, content []byte) bool {
-	// Name regex filter (uses cached compilation)
-	if filters.NameMatches != "" {
-		nameNode := node.ChildByFieldName("name")
-		if nameNode == nil {
-			return false
-		}
-		name := parser.GetNodeText(nameNode, content)
-		re, err := util.CompileRegex(filters.NameMatches)
-		if err != nil {
-			return false
-		}
-		if !re.MatchString(name) {
-			return false
-		}
-	}
-
-	// Exact name filter
-	if filters.NameExact != "" {
-		nameNode := node.ChildByFieldName("name")
-		if nameNode == nil {
-			return false
-		}
-		name := parser.GetNodeText(nameNode, content)
-		if name != filters.NameExact {
-			return false
-		}
-	}
-
-	// Kind filter
-	if len(filters.KindIn) > 0 {
-		nodeType := node.Type()
-		found := false
-		for _, kind := range filters.KindIn {
-			if nodeType == kind {
-				found = true
-				break
-			}
-		}
-		if !found {
-			return false
-		}
-	}
-
-	return true
-}
-
 // FormatResults formats match results for display (backward-compat wrapper, verbose mode).
 func FormatResults(results []MatchResult, maxResults int) string {
 	return FormatResultsWithOptions(results, maxResults, "verbose", 0)
@@ -485,7 +311,7 @@ func formatResults(results []MatchResult, maxResults int, format string, offset 
 	// Apply offset (pagination skip).
 	if offset > 0 {
 		if offset >= len(results) {
-			return "No matches found."
+			return fmt.Sprintf("No matches at offset %d: only %d match(es) in total.", offset, len(results))
 		}
 		results = results[offset:]
 	}
@@ -539,7 +365,7 @@ func formatResults(results []MatchResult, maxResults int, format string, offset 
 			// Truncate very long text
 			text := r.Text
 			if len(text) > 500 {
-				text = text[:500] + "..."
+				text = text[:util.RuneBoundary(text, 500)] + "..."
 			}
 			sb.WriteString("```\n")
 			sb.WriteString(text)
@@ -548,15 +374,13 @@ func formatResults(results []MatchResult, maxResults int, format string, offset 
 			// Show captures
 			if len(r.Captures) > 0 {
 				sb.WriteString("Captures: ")
-				first := true
-				for name, cap := range r.Captures {
-					if !first {
+				for i, name := range capturesInOrder(r.Captures) {
+					if i > 0 {
 						sb.WriteString(", ")
 					}
-					first = false
-					capText := cap.Text
+					capText := r.Captures[name].Text
 					if len(capText) > 50 {
-						capText = capText[:50] + "..."
+						capText = capText[:util.RuneBoundary(capText, 50)] + "..."
 					}
 					fmt.Fprintf(&sb, "$%s=%s", name, capText)
 				}
@@ -573,6 +397,13 @@ func formatResults(results []MatchResult, maxResults int, format string, offset 
 			sb.WriteByte('\n')
 		} else {
 			fmt.Fprintf(&sb, "[remaining: %d]\n", remaining)
+		}
+	}
+
+	for _, r := range results {
+		if r.Heuristic {
+			sb.WriteString(HeuristicNotice + "\n")
+			break
 		}
 	}
 

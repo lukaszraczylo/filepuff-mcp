@@ -109,8 +109,9 @@ func TestFormatResultsOffset(t *testing.T) {
 func TestFormatResultsOffsetBeyondEnd(t *testing.T) {
 	results := makeResults(3)
 	out := FormatResultsWithOptions(results, 0, "verbose", 10)
-	if out != "No matches found." {
-		t.Errorf("expected 'No matches found.' for offset beyond end, got: %s", out)
+	want := "No matches at offset 10: only 3 match(es) in total."
+	if out != want {
+		t.Errorf("offset beyond end: got %q, want %q", out, want)
 	}
 }
 
