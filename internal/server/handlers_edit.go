@@ -37,6 +37,7 @@ func (s *Server) handleEdit(ctx context.Context, request mcp.CallToolRequest) (*
 		)), nil
 	}
 
+	file = s.cfg.ResolvePath(file)
 	if !s.cfg.IsPathAllowed(file) {
 		return mcp.NewToolResultError("file is outside workspace root"), nil
 	}

@@ -121,6 +121,7 @@ func (s *Server) handleReadResource(req mcp.ReadResourceRequest) ([]mcp.Resource
 		return nil, fmt.Errorf("read resource URI missing path")
 	}
 
+	filePath = s.cfg.ResolvePath(filePath)
 	if !s.cfg.IsPathAllowed(filePath) {
 		return nil, fmt.Errorf("path is outside workspace root")
 	}

@@ -105,6 +105,17 @@ var AllowedLSPBinaries = map[string]bool{
 	"ccls":          true,
 }
 
+// SetTimeout sets the per-request LSP timeout. A non-positive d keeps the
+// current value. Call it before the first request.
+func (m *Manager) SetTimeout(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	m.mu.Lock()
+	m.timeout = d
+	m.mu.Unlock()
+}
+
 // NewManager creates a new LSP manager.
 func NewManager(workspaceRoot string, logger *slog.Logger) *Manager {
 	m := &Manager{

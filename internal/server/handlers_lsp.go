@@ -27,6 +27,7 @@ func (s *Server) handleLSPQuery(ctx context.Context, request mcp.CallToolRequest
 		return mcp.NewToolResultError("file is required"), nil
 	}
 
+	file = s.cfg.ResolvePath(file)
 	if !s.cfg.IsPathAllowed(file) {
 		return mcp.NewToolResultError("file is outside workspace root"), nil
 	}
@@ -293,6 +294,7 @@ func formatReferencesCompact(filePath string, locs []lsp.Location) string {
 // readFilePreview reads a few lines from a file around the given line.
 // It validates that the file path is within the allowed workspace before reading.
 func (s *Server) readFilePreview(file string, line, contextLines int) string {
+	file = s.cfg.ResolvePath(file)
 	if !s.cfg.IsPathAllowed(file) {
 		s.logger.Warn("readFilePreview: path not allowed", "path", file)
 		return ""

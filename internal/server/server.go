@@ -69,6 +69,7 @@ func New(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 	// Initialize LSP manager if enabled
 	if cfg.EnableLSP {
 		s.lspManager = lsp.NewManager(cfg.WorkspaceRoot, logger)
+		s.lspManager.SetTimeout(cfg.LSPTimeout)
 	}
 
 	// Build OnAfterInitialize hook that parses client capability prefs.

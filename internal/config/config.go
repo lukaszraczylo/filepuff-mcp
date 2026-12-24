@@ -30,7 +30,7 @@ type Config struct {
 
 // Default values for configuration.
 const (
-	DefaultLSPTimeout                 = 5 * time.Minute
+	DefaultLSPTimeout                 = 10 * time.Second
 	DefaultSearchTimeout              = 30 * time.Second
 	DefaultMaxFileSize                = 10 * 1024 * 1024 // 10 MB
 	DefaultMaxParseSize               = 10 * 1024 * 1024 // 10 MB
@@ -147,11 +147,28 @@ func (c *Config) loadFromEnv() {
 	}
 }
 
+// ResolvePath returns path as an absolute, cleaned path. A relative path is
+// joined to the workspace root, not to the process working directory, so tools
+// read the same file that IsPathAllowed checked.
+func (c *Config) ResolvePath(path string) string {
+	if path == "" || filepath.IsAbs(path) {
+		return filepath.Clean(path)
+	}
+	root, err := filepath.Abs(c.WorkspaceRoot)
+	if err != nil {
+		root = c.WorkspaceRoot
+	}
+	return filepath.Join(root, path)
+}
+
 // IsPathAllowed checks if a path is within the workspace root.
-// It resolves symlinks to prevent path traversal attacks.
+// It resolves symlinks to prevent path traversal attacks. A relative path is
+// resolved against the workspace root (see ResolvePath).
 func (c *Config) IsPathAllowed(path string) bool {
-	// Get absolute path of the target
-	absPath, err := filepath.Abs(path)
+	if path == "" {
+		return false
+	}
+	absPath, err := filepath.Abs(c.ResolvePath(path))
 	if err != nil {
 		return false
 	}

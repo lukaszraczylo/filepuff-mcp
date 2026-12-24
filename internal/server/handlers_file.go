@@ -383,6 +383,7 @@ func applyStrip(lines []string, lineStart, lineEnd int, stripFlags []parser.Stri
 
 // loadFileForRead performs workspace, stat, size, and read checks for a path.
 func (s *Server) loadFileForRead(path string) ([]byte, error) {
+	path = s.cfg.ResolvePath(path)
 	if !s.cfg.IsPathAllowed(path) {
 		return nil, fmt.Errorf("path is outside workspace root")
 	}

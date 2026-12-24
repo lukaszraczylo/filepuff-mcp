@@ -324,28 +324,5 @@ func symbolKindIcon(kind protocol.SymbolKind) string {
 
 // languageToExtensions maps language names to file extensions.
 func languageToExtensions(language string) []string {
-	switch strings.ToLower(language) {
-	case "go":
-		return []string{".go"}
-	case "typescript":
-		return []string{".ts"}
-	case "javascript":
-		return []string{".js"}
-	case "python":
-		return []string{".py"}
-	case "c":
-		return []string{".c"}
-	case "cpp", "c++":
-		return []string{".cpp"}
-	case "html":
-		return []string{".html", ".htm"}
-	case "vue":
-		return []string{".vue"}
-	case "elixir":
-		return []string{".ex", ".exs"}
-	case "rust":
-		return []string{".rs"}
-	default:
-		return nil
-	}
+	return protocol.LanguageExtensions(protocol.ParseLanguage(language))
 }

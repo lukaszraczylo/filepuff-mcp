@@ -1,7 +1,10 @@
 // Package protocol defines shared types used across the MCP file operations server.
 package protocol
 
-import "path/filepath"
+import (
+	"path/filepath"
+	"strings"
+)
 
 // Location represents a position in a file.
 type Location struct {
@@ -69,35 +72,80 @@ const (
 	LangUnknown    Language = "unknown"
 )
 
-// DetectLanguage detects the language from a filename.
+// languageExtensions is the single source of truth for which file extensions
+// belong to each language.
+var languageExtensions = map[Language][]string{
+	LangGo:         {".go"},
+	LangTypeScript: {".ts", ".tsx", ".mts", ".cts"},
+	LangJavaScript: {".js", ".jsx", ".mjs", ".cjs"},
+	LangPython:     {".py", ".pyw"},
+	LangC:          {".c", ".h"},
+	LangCpp:        {".cpp", ".cc", ".cxx", ".hpp", ".hxx", ".hh"},
+	LangHTML:       {".html", ".htm"},
+	LangVue:        {".vue"},
+	LangJSON:       {".json"},
+	LangYAML:       {".yaml", ".yml"},
+	LangElixir:     {".ex", ".exs"},
+	LangRust:       {".rs"},
+}
+
+// extensionLanguage is the reverse index of languageExtensions.
+var extensionLanguage = func() map[string]Language {
+	m := make(map[string]Language)
+	for lang, exts := range languageExtensions {
+		for _, ext := range exts {
+			m[ext] = lang
+		}
+	}
+	return m
+}()
+
+// DetectLanguage detects the language from a filename. The extension match is
+// case-insensitive.
 func DetectLanguage(filename string) Language {
-	ext := filepath.Ext(filename)
-	switch ext {
-	case ".go":
-		return LangGo
-	case ".ts", ".tsx":
-		return LangTypeScript
-	case ".js", ".jsx", ".mjs", ".cjs":
-		return LangJavaScript
-	case ".py", ".pyw":
-		return LangPython
-	case ".c", ".h":
-		return LangC
-	case ".cpp", ".cc", ".cxx", ".hpp", ".hxx":
+	if lang, ok := extensionLanguage[strings.ToLower(filepath.Ext(filename))]; ok {
+		return lang
+	}
+	return LangUnknown
+}
+
+// LanguageExtensions returns the file extensions of lang, or nil for an
+// unknown language. The returned slice is a copy.
+func LanguageExtensions(lang Language) []string {
+	exts := languageExtensions[lang]
+	if exts == nil {
+		return nil
+	}
+	return append([]string(nil), exts...)
+}
+
+// ParseLanguage maps a user-supplied language name, including common aliases
+// such as "c++", "ts" and "js", to a Language. It returns LangUnknown when the
+// name is not recognised.
+func ParseLanguage(name string) Language {
+	switch n := strings.ToLower(strings.TrimSpace(name)); n {
+	case "c++", "cxx", "cc":
 		return LangCpp
-	case ".html", ".htm":
-		return LangHTML
-	case ".vue":
-		return LangVue
-	case ".json":
-		return LangJSON
-	case ".yaml", ".yml":
-		return LangYAML
-	case ".ex", ".exs":
-		return LangElixir
-	case ".rs":
+	case "ts", "tsx":
+		return LangTypeScript
+	case "js", "jsx":
+		return LangJavaScript
+	case "py":
+		return LangPython
+	case "golang":
+		return LangGo
+	case "rs":
 		return LangRust
+	case "ex", "exs":
+		return LangElixir
+	case "yml":
+		return LangYAML
+	case "htm":
+		return LangHTML
 	default:
+		if _, ok := languageExtensions[Language(n)]; ok {
+			return Language(n)
+		}
 		return LangUnknown
 	}
 }
