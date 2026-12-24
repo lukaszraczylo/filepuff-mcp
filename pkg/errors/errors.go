@@ -320,3 +320,36 @@ func NewInvalidEditError(message string) *StructuredError {
 	return New(ErrInvalidEdit, message).
 		WithRemediation("Review the edit request and ensure all required fields are provided with valid values")
 }
+
+// NewParserNotFound creates an error for a language with no usable parser.
+func NewParserNotFound(language string) *StructuredError {
+	return New(ErrParserNotFound, fmt.Sprintf("unsupported language: %s (no parser available)", language)).
+		WithContext("language", language).
+		WithRemediation("Use a supported language: go, typescript, javascript, python, c, cpp, html, vue, elixir, rust")
+}
+
+// NewInvalidQuery creates an error for a malformed AST query request.
+func NewInvalidQuery(message string) *StructuredError {
+	return New(ErrInvalidQuery, message).
+		WithRemediation("Review the query parameters and provide valid values")
+}
+
+// NewQueryCompile creates an error for an AST pattern that does not compile.
+func NewQueryCompile(pattern string, cause error) *StructuredError {
+	return Wrap(ErrQueryCompile, fmt.Sprintf("invalid pattern: %s", SanitizeError(cause)), cause).
+		WithContext("pattern", pattern).
+		WithRemediation("Use $NAME for a single capture, $$$ARGS for many items and $_ as a wildcard")
+}
+
+// NewQueryTimeout creates an error for an AST query that exceeded its deadline.
+func NewQueryTimeout(cause error) *StructuredError {
+	return Wrap(ErrQueryTimeout, "ast query timed out", cause).
+		WithRemediation("Use a more specific pattern, narrow paths or reduce max_results")
+}
+
+// NewLSPTimeout creates an error for an LSP operation that exceeded its deadline.
+func NewLSPTimeout(operation string, cause error) *StructuredError {
+	return Wrap(ErrLSPTimeout, fmt.Sprintf("%s timed out waiting for the language server", operation), cause).
+		WithContext("operation", operation).
+		WithRemediation("Wait for the language server to finish indexing, then retry, or raise MCP_LSP_TIMEOUT")
+}

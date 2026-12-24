@@ -71,3 +71,29 @@ func TestIsAndGetCodeWrapped(t *testing.T) {
 		})
 	}
 }
+
+func TestQueryAndLSPConstructors(t *testing.T) {
+	cause := errors.New("bad")
+	tests := []struct {
+		err  error
+		name string
+		code ErrorCode
+	}{
+		{NewParserNotFound("klingon"), "parser not found", ErrParserNotFound},
+		{NewInvalidQuery("pattern is required"), "invalid query", ErrInvalidQuery},
+		{NewQueryCompile("$$", cause), "query compile", ErrQueryCompile},
+		{NewQueryTimeout(cause), "query timeout", ErrQueryTimeout},
+		{NewLSPTimeout("hover", cause), "lsp timeout", ErrLSPTimeout},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var se *StructuredError
+			if !errors.As(tt.err, &se) || se.Code != tt.code {
+				t.Fatalf("code = %v, want %v", GetCode(tt.err), tt.code)
+			}
+			if !strings.HasPrefix(se.UserMessage(), fmt.Sprintf("[%d]", tt.code)) {
+				t.Errorf("UserMessage = %q", se.UserMessage())
+			}
+		})
+	}
+}

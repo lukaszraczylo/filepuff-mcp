@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -267,5 +268,58 @@ func TestASTQuerySkipsFIFO(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("ast_query hung on a FIFO named x.go")
+	}
+}
+
+func TestASTQueryErrorCodes(t *testing.T) {
+	srv, dir := newFeaturesServer(t)
+	base := func() map[string]interface{} {
+		return map[string]interface{}{"pattern": "func $NAME() $RET", "language": "go", "paths": []interface{}{dir}}
+	}
+	tests := []struct {
+		mutate func(m map[string]interface{})
+		name   string
+		prefix string
+	}{
+		{func(m map[string]interface{}) { delete(m, "pattern") }, "missing pattern", "[1401]"},
+		{func(m map[string]interface{}) { m["pattern"] = "" }, "empty pattern", "[1404]"},
+		{func(m map[string]interface{}) { m["max_results"] = float64(0) }, "zero max", "[1401]"},
+		{func(m map[string]interface{}) { m["language"] = "klingon" }, "unknown language", "[1101]"},
+		{func(m map[string]interface{}) { m["name_matches"] = "(" }, "bad filter regex", "[1401]"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := base()
+			tt.mutate(m)
+			text, isErr := runAST(t, srv, m)
+			if !isErr || !strings.HasPrefix(text, tt.prefix) {
+				t.Errorf("isErr=%v text=%q want prefix %q", isErr, text, tt.prefix)
+			}
+		})
+	}
+}
+
+func TestASTWalkErrorResult(t *testing.T) {
+	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	tests := []struct {
+		ctx    context.Context
+		name   string
+		prefix string
+	}{
+		{expired, "deadline", "[1402]"},
+		{cancelled, "cancelled", "request cancelled"},
+		{context.Background(), "plain", "boom"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res := astWalkErrorResult(tt.ctx, errors.New("boom"))
+			text := res.Content[0].(mcp.TextContent).Text
+			if !res.IsError || !strings.HasPrefix(text, tt.prefix) {
+				t.Errorf("text=%q want prefix %q", text, tt.prefix)
+			}
+		})
 	}
 }

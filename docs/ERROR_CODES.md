@@ -12,7 +12,7 @@ All errors in mcp-filepuff use structured error handling with the following comp
 - **Remediation**: Suggested steps to resolve the error
 - **Cause**: Underlying error (if wrapping another error)
 
-Codes marked "reserved (not emitted yet)" are defined but no code path returns them today.
+Codes marked "reserved (not emitted yet)" are defined but no code path returns them today. Each reserved entry gives the reason.
 
 ## Error Categories
 
@@ -121,7 +121,7 @@ scoop install ripgrep
 
 ### 1005 - ErrNoResults
 
-**Status**: reserved (not emitted yet).
+**Status**: reserved (not emitted yet): `file_search` returns a normal result for zero matches.
 
 **Description**: Search completed but found no matches.
 
@@ -133,7 +133,7 @@ scoop install ripgrep
 
 ### 1101 - ErrParserNotFound
 
-**Status**: reserved (not emitted yet).
+**Status**: emitted by `ast_query` for an unsupported language (`internal/server/handlers_ast.go`).
 
 **Description**: No Tree-sitter parser is available for the requested language.
 
@@ -208,7 +208,7 @@ scoop install ripgrep
 
 ### 1105 - ErrInvalidSyntax
 
-**Status**: reserved (not emitted yet).
+**Status**: reserved (not emitted yet): the parser lists syntax errors in a successful parse result, and edit validation uses 1307.
 
 **Description**: File contains syntax errors that prevent proper parsing.
 
@@ -268,7 +268,7 @@ Install the appropriate language server for your language.
 
 ### 1203 - ErrLSPTimeout
 
-**Status**: reserved (not emitted yet).
+**Status**: emitted by `lsp_query` when the language server call hits its deadline (`internal/server/handlers_lsp.go`, `lspErrorResult`).
 
 **Description**: LSP operation exceeded timeout.
 
@@ -312,7 +312,7 @@ Install the appropriate language server for your language.
 
 ### 1205 - ErrNoHoverInfo
 
-**Status**: reserved (not emitted yet).
+**Status**: reserved (not emitted yet): `lsp_query` returns a normal result when there is no hover text.
 
 **Description**: No hover information available at the requested position.
 
@@ -322,7 +322,7 @@ Install the appropriate language server for your language.
 
 ### 1206 - ErrNoDefinition
 
-**Status**: reserved (not emitted yet).
+**Status**: reserved (not emitted yet): `lsp_query` returns a normal result when there is no definition.
 
 **Description**: No definition found for the symbol at the requested position.
 
@@ -335,7 +335,7 @@ Install the appropriate language server for your language.
 
 ### 1207 - ErrNoReferences
 
-**Status**: reserved (not emitted yet).
+**Status**: reserved (not emitted yet): `lsp_query` returns a normal result when there are no references.
 
 **Description**: No references found for the symbol.
 
@@ -383,7 +383,7 @@ Review the edit request and ensure all required fields are provided.
 
 ### 1303 - ErrFileNotFound
 
-**Status**: reserved (not emitted yet).
+**Status**: emitted by `edit_apply` (`internal/edit/write.go`) and `file_read` (`internal/server/handlers_file.go`, `loadFileForRead`).
 
 **Description**: The target file does not exist.
 
@@ -497,7 +497,7 @@ Review the edit request and ensure all required fields are provided.
 
 ### 1401 - ErrInvalidQuery
 
-**Status**: reserved (not emitted yet).
+**Status**: emitted by `ast_query` for a missing pattern or language, a bad `max_results` or an invalid query (`internal/server/handlers_ast.go`).
 
 **Description**: The AST query is malformed.
 
@@ -515,7 +515,7 @@ Review query syntax. Valid patterns use:
 
 ### 1402 - ErrQueryTimeout
 
-**Status**: reserved (not emitted yet).
+**Status**: emitted by `ast_query` when the request deadline expires (`internal/server/handlers_ast.go`, `astWalkErrorResult`).
 
 **Description**: AST query exceeded timeout.
 
@@ -532,7 +532,7 @@ Review query syntax. Valid patterns use:
 
 ### 1403 - ErrNoMatches
 
-**Status**: reserved (not emitted yet).
+**Status**: reserved (not emitted yet): `ast_query` returns a normal result for zero matches.
 
 **Description**: Query executed successfully but found no matches.
 
@@ -542,7 +542,7 @@ Review query syntax. Valid patterns use:
 
 ### 1404 - ErrQueryCompile
 
-**Status**: reserved (not emitted yet).
+**Status**: emitted by `ast_query` when the pattern does not compile (`internal/server/handlers_ast.go`).
 
 **Description**: Failed to compile the query pattern.
 
@@ -619,7 +619,7 @@ mcp-filepuff -workspace /path/to/workspace
 
 ### 1901 - ErrCacheFailed
 
-**Status**: reserved (not emitted yet).
+**Status**: reserved (not emitted yet): no cache operation returns an error to a caller.
 
 **Description**: Cache operation failed.
 
@@ -631,7 +631,7 @@ mcp-filepuff -workspace /path/to/workspace
 
 ### 1902 - ErrConcurrency
 
-**Status**: reserved (not emitted yet).
+**Status**: reserved (not emitted yet): no code path reports a concurrency fault.
 
 **Description**: Concurrency-related error (race condition, deadlock).
 

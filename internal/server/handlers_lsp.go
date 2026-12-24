@@ -123,7 +123,7 @@ func (s *Server) handleLSPQuery(ctx context.Context, request mcp.CallToolRequest
 // lspErrorResult names the cause of a failed LSP call, including timeouts.
 func lspErrorResult(op string, err error) *mcp.CallToolResult {
 	if stderrors.Is(err, context.DeadlineExceeded) {
-		return mcp.NewToolResultError(fmt.Sprintf("%s timed out waiting for the language server: %s", op, errors.SanitizeError(err)))
+		return errorResult(errors.NewLSPTimeout(op, err))
 	}
 	return mcp.NewToolResultError(fmt.Sprintf("%s failed: %s", op, errors.SanitizeError(err)))
 }

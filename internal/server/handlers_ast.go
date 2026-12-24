@@ -15,6 +15,7 @@ import (
 	"github.com/lukaszraczylo/mcp-filepuff/internal/cursor"
 	"github.com/lukaszraczylo/mcp-filepuff/internal/parser"
 	"github.com/lukaszraczylo/mcp-filepuff/internal/query"
+	mcperrors "github.com/lukaszraczylo/mcp-filepuff/pkg/errors"
 	"github.com/lukaszraczylo/mcp-filepuff/pkg/protocol"
 	"github.com/mark3labs/mcp-go/mcp"
 )
@@ -82,11 +83,11 @@ func (p *astQueryParams) astQuery() *query.ASTQuery {
 func (s *Server) resolveASTQueryParams(request mcp.CallToolRequest) (*astQueryParams, *mcp.CallToolResult) {
 	pattern, err := request.RequireString("pattern")
 	if err != nil {
-		return nil, mcp.NewToolResultError("pattern is required")
+		return nil, errorResult(mcperrors.NewInvalidQuery("pattern is required"))
 	}
 	language, err := request.RequireString("language")
 	if err != nil {
-		return nil, mcp.NewToolResultError("language is required")
+		return nil, errorResult(mcperrors.NewInvalidQuery("language is required"))
 	}
 
 	p := &astQueryParams{
@@ -110,7 +111,7 @@ func (s *Server) resolveASTQueryParams(request mcp.CallToolRequest) (*astQueryPa
 	}
 	p.maxResults = effectiveInt(request, "max_results", prefsMaxResults, defaultASTMaxResults)
 	if p.maxResults < 1 {
-		return nil, mcp.NewToolResultError(fmt.Sprintf("max_results must be at least 1, got %d", p.maxResults))
+		return nil, errorResult(mcperrors.NewInvalidQuery(fmt.Sprintf("max_results must be at least 1, got %d", p.maxResults)))
 	}
 	if p.maxResults > maxASTMaxResults {
 		p.maxResults = maxASTMaxResults
@@ -348,6 +349,22 @@ func buildASTCursorFooter(total, offset, maxResults int, queryHash, fingerprint 
 	return fmt.Sprintf("[cursor: %s, remaining: %s]", nextCursor, remaining)
 }
 
+// errorResult renders a structured error as an MCP error result with its code.
+func errorResult(err *mcperrors.StructuredError) *mcp.CallToolResult {
+	return mcp.NewToolResultError(err.UserMessage())
+}
+
+// astWalkErrorResult maps a failed walk to a timeout, a cancellation or the raw error.
+func astWalkErrorResult(ctx context.Context, err error) *mcp.CallToolResult {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return errorResult(mcperrors.NewQueryTimeout(ctx.Err()))
+	}
+	if ctx.Err() != nil {
+		return mcp.NewToolResultError("request cancelled")
+	}
+	return mcp.NewToolResultError(err.Error())
+}
+
 // handleASTQuery handles the ast_query tool.
 func (s *Server) handleASTQuery(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	// Acquire semaphore to limit concurrent queries (prevents CPU exhaustion)
@@ -371,24 +388,21 @@ func (s *Server) handleASTQuery(ctx context.Context, request mcp.CallToolRequest
 	exts := languageToExtensions(p.language)
 	// JSON and YAML parse without a tree-sitter tree, so there is nothing to match against.
 	if len(exts) == 0 || lang == protocol.LangJSON || lang == protocol.LangYAML {
-		return mcp.NewToolResultError(fmt.Sprintf("unsupported language: %s (supported: go, typescript, javascript, python, c, cpp, html, vue, elixir, rust)", p.language)), nil
+		return errorResult(mcperrors.NewParserNotFound(p.language)), nil
 	}
 	if _, err := query.ParsePattern(p.pattern); err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("invalid pattern: %s", err)), nil
+		return errorResult(mcperrors.NewQueryCompile(p.pattern, err)), nil
 	}
 	p.language = string(lang)
 
 	astQuery := p.astQuery()
 	if err := astQuery.Validate(); err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("invalid query: %s", err)), nil
+		return errorResult(mcperrors.NewInvalidQuery(fmt.Sprintf("invalid query: %s", err))), nil
 	}
 
 	res, err := s.runASTQueryWalk(ctx, p, exts)
 	if err != nil {
-		if ctx.Err() != nil {
-			return mcp.NewToolResultError("request cancelled"), nil
-		}
-		return mcp.NewToolResultError(err.Error()), nil
+		return astWalkErrorResult(ctx, err), nil
 	}
 
 	cursorFooter := buildASTCursorFooter(res.total, p.offset, p.maxResults, p.queryHash, res.fingerprint, res.capped)

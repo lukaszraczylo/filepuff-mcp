@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"os"
@@ -472,5 +474,26 @@ func TestReadFilePreviewStripsCarriageReturn(t *testing.T) {
 	}
 	if !strings.Contains(out, "func B() {}") {
 		t.Errorf("preview lost line text: %q", out)
+	}
+}
+
+func TestLSPErrorResultCodes(t *testing.T) {
+	tests := []struct {
+		err    error
+		name   string
+		prefix string
+	}{
+		{context.DeadlineExceeded, "deadline", "[1203]"},
+		{fmt.Errorf("wrapped: %w", context.DeadlineExceeded), "wrapped deadline", "[1203]"},
+		{errors.New("boom"), "other", "hover failed"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			res := lspErrorResult("hover", tt.err)
+			text := res.Content[0].(mcp.TextContent).Text
+			if !res.IsError || !strings.HasPrefix(text, tt.prefix) {
+				t.Errorf("text=%q want prefix %q", text, tt.prefix)
+			}
+		})
 	}
 }

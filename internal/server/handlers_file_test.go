@@ -1233,3 +1233,12 @@ func TestFileSearchGlobs(t *testing.T) {
 		})
 	}
 }
+
+func TestFileReadMissingFileCode(t *testing.T) {
+	tmp := t.TempDir()
+	srv := newTestServer(t, tmp)
+	text := callRead(t, srv, map[string]interface{}{"path": filepath.Join(tmp, "nope.go")})
+	if !strings.HasPrefix(text, "[1303]") {
+		t.Errorf("text = %q, want prefix [1303]", text)
+	}
+}

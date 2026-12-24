@@ -477,7 +477,7 @@ func (s *Server) loadFileForRead(path string, allowBinary bool) ([]byte, error) 
 	info, err := os.Stat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("file not found: %s", path)
+			return nil, errors.NewFileNotFoundError(path)
 		}
 		if os.IsPermission(err) {
 			return nil, fmt.Errorf("permission denied: %s", path)
