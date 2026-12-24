@@ -424,8 +424,8 @@ func TestIsPathAllowedEdgeCases(t *testing.T) {
 		{
 			name:    "dot_relative",
 			path:    ".",
-			allowed: false,
-			desc:    "current directory should not be allowed",
+			allowed: true,
+			desc:    "relative paths resolve against the workspace root, so . is the root",
 		},
 		{
 			name:    "empty_path",
