@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // Match represents a fuzzy match result.
@@ -53,11 +54,11 @@ func (m *Matcher) Match(query string, candidates []string) []Match {
 		}
 
 		// Calculate similarity (0.0 to 1.0)
-		maxLen := max(len(query), len(candidate))
+		maxLen := max(utf8.RuneCountInString(query), utf8.RuneCountInString(candidate))
 		similarity := 1.0 - float64(dist)/float64(maxLen)
 
 		// Calculate composite score
-		score := m.calculateScore(queryLower, candidateLower, dist, similarity)
+		score := m.calculateScore(queryLower, candidateLower, candidate, dist, similarity)
 
 		matches = append(matches, Match{
 			Text:       candidate,
@@ -67,16 +68,20 @@ func (m *Matcher) Match(query string, candidates []string) []Match {
 		})
 	}
 
-	// Sort by score descending
+	// Sort by score descending; ties break on text so the order is deterministic.
 	sort.Slice(matches, func(i, j int) bool {
-		return matches[i].Score > matches[j].Score
+		if matches[i].Score != matches[j].Score {
+			return matches[i].Score > matches[j].Score
+		}
+		return matches[i].Text < matches[j].Text
 	})
 
 	return matches
 }
 
 // calculateScore computes a composite score considering multiple factors.
-func (m *Matcher) calculateScore(query, candidate string, dist int, similarity float64) float64 {
+// query and candidate are lowercased; original keeps the case needed for boundary detection.
+func (m *Matcher) calculateScore(query, candidate, original string, dist int, similarity float64) float64 {
 	score := similarity
 
 	// Bonus for exact match
@@ -90,12 +95,12 @@ func (m *Matcher) calculateScore(query, candidate string, dist int, similarity f
 	}
 
 	// Bonus for word boundary matches (e.g., "getName" matches "get")
-	if containsWordBoundary(candidate, query) {
+	if containsWordBoundary(original, query) {
 		score += 0.5
 	}
 
 	// Penalty for length difference (prefer similar-length matches)
-	lenDiff := abs(len(candidate) - len(query))
+	lenDiff := abs(utf8.RuneCountInString(candidate) - utf8.RuneCountInString(query))
 	score -= float64(lenDiff) * 0.01
 
 	// Penalty for edit distance
@@ -111,10 +116,10 @@ func levenshteinDistance(s1, s2 string) int {
 		return 0
 	}
 	if len(s1) == 0 {
-		return len(s2)
+		return utf8.RuneCountInString(s2)
 	}
 	if len(s2) == 0 {
-		return len(s1)
+		return utf8.RuneCountInString(s1)
 	}
 
 	// Ensure s1 is the shorter string for space optimization
@@ -168,10 +173,10 @@ func DamerauLevenshteinDistance(s1, s2 string) int {
 		return 0
 	}
 	if len(s1) == 0 {
-		return len(s2)
+		return utf8.RuneCountInString(s2)
 	}
 	if len(s2) == 0 {
-		return len(s1)
+		return utf8.RuneCountInString(s1)
 	}
 
 	r1 := []rune(s1)
@@ -306,37 +311,44 @@ func jaroSimilarity(r1, r2 []rune) float64 {
 		float64(matches-transpositions/2)/float64(matches)) / 3.0
 }
 
-// containsWordBoundary checks if query appears at word boundaries in text.
+// containsWordBoundary checks if query appears at a word boundary in text.
+// Matching ignores case, but boundaries use the original case of text.
 func containsWordBoundary(text, query string) bool {
-	textLower := strings.ToLower(text)
-	queryLower := strings.ToLower(query)
-
-	idx := strings.Index(textLower, queryLower)
-	if idx == -1 {
+	t := []rune(text)
+	q := []rune(query)
+	if len(q) == 0 {
 		return false
 	}
-
-	// Check if match is at start
-	if idx == 0 {
-		return true
+	for i := range q {
+		q[i] = unicode.ToLower(q[i])
 	}
 
-	// Check for underscore or non-alphanumeric boundary
-	prevRune := rune(text[idx-1])
-	if !unicode.IsLetter(prevRune) && !unicode.IsDigit(prevRune) {
-		return true
-	}
-
-	// Check for camelCase boundary (lowercase before uppercase)
-	if idx > 0 && len(text) > idx {
-		curr := rune(text[idx])
-		prev := rune(text[idx-1])
+	for idx := 0; idx+len(q) <= len(t); idx++ {
+		if !equalFoldRunes(t[idx:idx+len(q)], q) {
+			continue
+		}
+		if idx == 0 {
+			return true
+		}
+		prev, curr := t[idx-1], t[idx]
+		if !unicode.IsLetter(prev) && !unicode.IsDigit(prev) {
+			return true
+		}
 		if unicode.IsLower(prev) && unicode.IsUpper(curr) {
 			return true
 		}
 	}
-
 	return false
+}
+
+// equalFoldRunes reports whether lowercased a equals the already lowercased b.
+func equalFoldRunes(a, b []rune) bool {
+	for i := range a {
+		if unicode.ToLower(a[i]) != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // Helper functions

@@ -1,6 +1,7 @@
 package fuzzy
 
 import (
+	"math"
 	"testing"
 )
 
@@ -271,5 +272,63 @@ func BenchmarkMatcher_Match(b *testing.B) {
 	for i := range b.N {
 		_ = m.Match("getuser", candidates)
 		_ = i
+	}
+}
+
+// G10: camelCase boundaries must score even though matching is case-insensitive.
+func TestMatcher_CamelCaseBoundaryBonus(t *testing.T) {
+	m := New(3)
+	got := m.Match("name", []string{"xname", "xName"})
+	if len(got) != 2 || got[0].Text != "xName" {
+		t.Fatalf("camelCase candidate must rank first, got %+v", got)
+	}
+	if got[0].Score <= got[1].Score {
+		t.Errorf("camelCase score %v not above flat score %v", got[0].Score, got[1].Score)
+	}
+}
+
+// G11: similarity and distance count runes, and equal scores sort deterministically.
+func TestMatcher_RuneSimilarityAndStableOrder(t *testing.T) {
+	tests := []struct {
+		name  string
+		query string
+		cand  string
+		want  float64
+	}{
+		{"multibyte substitution", "ñandu", "nandu", 0.8},
+		{"identical multibyte", "日本語", "日本語", 1.0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := New(2).Match(tt.query, []string{tt.cand})
+			if len(got) != 1 || math.Abs(got[0].Similarity-tt.want) > 1e-9 {
+				t.Errorf("Match(%q,%q) = %+v, want similarity %v", tt.query, tt.cand, got, tt.want)
+			}
+		})
+	}
+
+	if d := levenshteinDistance("", "ñü"); d != 2 {
+		t.Errorf("levenshteinDistance with empty side = %d, want 2", d)
+	}
+
+	cands := []string{"abd", "abc", "abe", "abf"}
+	first := New(1).Match("abx", cands)
+	for range 20 {
+		again := New(1).Match("abx", cands)
+		for i := range first {
+			if first[i].Text != again[i].Text {
+				t.Fatalf("unstable order: %v vs %v", first, again)
+			}
+		}
+	}
+	if first[0].Text != "abc" {
+		t.Errorf("ties must sort by text, got %v", first)
+	}
+}
+
+// G12: the integer division in Jaro follows the standard definition.
+func TestJaroWinklerKnownValues(t *testing.T) {
+	if got := JaroWinklerSimilarity("MARTHA", "MARHTA"); math.Abs(got-0.9611) > 1e-3 {
+		t.Errorf("JaroWinkler(MARTHA, MARHTA) = %v, want about 0.9611", got)
 	}
 }
