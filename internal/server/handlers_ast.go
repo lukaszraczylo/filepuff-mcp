@@ -283,7 +283,8 @@ func (s *Server) runASTQueryWalk(ctx context.Context, p *astQueryParams, exts []
 			res.failed++
 			continue
 		}
-		matches, matchErr := s.matcher.Match(ctx, astQuery, parsed.Tree, content, f.path)
+		// Matching on the display path keeps result paths and in_file globs relative to the workspace root.
+		matches, matchErr := s.matcher.Match(ctx, astQuery, parsed.Tree, content, s.relPath(f.path))
 		if matchErr != nil {
 			// Validate ran before the walk, so a Match error is not specific to one file.
 			return nil, fmt.Errorf("matching %s: %w", s.relPath(f.path), matchErr)

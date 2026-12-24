@@ -209,3 +209,17 @@ func TestASTQueryPatternNoticeOnZeroMatches(t *testing.T) {
 		t.Errorf("want notice and no-match line, got %q", text)
 	}
 }
+
+func TestASTQueryResultPathsRelativeToRoot(t *testing.T) {
+	srv, dir := newFeaturesServer(t)
+	text, isErr := runAST(t, srv, map[string]interface{}{"pattern": "func $NAME() $RET", "language": "go", "paths": []interface{}{dir}})
+	if isErr {
+		t.Fatalf("unexpected error: %q", text)
+	}
+	if strings.Contains(text, dir) {
+		t.Errorf("result paths must be relative to the workspace root, got %q", text)
+	}
+	if !strings.Contains(text, "b.go") {
+		t.Errorf("want b.go in results, got %q", text)
+	}
+}
