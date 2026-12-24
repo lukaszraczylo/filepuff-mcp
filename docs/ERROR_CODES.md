@@ -347,7 +347,7 @@ Install the appropriate language server for your language.
 
 ### 1301 - ErrEditFailed
 
-**Status**: reserved (not emitted yet).
+**Status**: emitted by `edit_apply` when an edit fails for a reason that has no more specific code (`internal/edit/edit.go` `failResult`, `internal/server/handlers_edit.go`).
 
 **Description**: General edit operation failure.
 
@@ -556,7 +556,7 @@ Review query syntax. Valid patterns use:
 
 ### 1501 - ErrInvalidConfig
 
-**Status**: reserved (not emitted yet).
+**Status**: emitted at startup by `config.Load` when a value fails validation: `max_file_size`, `max_parse_size` or `lsp_timeout` is not positive, or `workspace_root` is missing or is not a directory. The server exits.
 
 **Description**: Configuration file or value is invalid.
 
