@@ -6,10 +6,10 @@ A Go-based MCP (Model Context Protocol) server for Claude Code providing intelli
 
 - **Fast Text Search**: Powered by ripgrep for blazing-fast code search with regex support
 - **AST-Aware File Reading**: Read files with symbol extraction using Tree-sitter
-- **Code Pattern Matching**: Query code using patterns with capture placeholders
-- **LSP Integration**: Go-to-definition, find references, and symbol info via language servers
-- **Safe Editing**: AST-aware file editing with syntax validation (edit_apply)
-- **Multi-Language Support**: Go, TypeScript, JavaScript, Python, C, C++, HTML, Vue, React
+- **Code Pattern Matching**: Query code with structural patterns and `$VAR` capture placeholders
+- **LSP Integration**: Hover, go-to-definition, find references, rename preview and diagnostics via language servers (lsp_query)
+- **Safe Editing**: AST-aware file editing that rejects edits adding syntax errors, with an optional etag guard and file creation (edit_apply)
+- **Multi-Language Support**: Go, TypeScript, JavaScript, Python, C, C++, Rust, HTML, Vue, Elixir (see [Supported Languages](#supported-languages))
 - **Token Efficient**: Optimized for minimal token usage with symbols-only mode and output limiting
 
 ## Installation
@@ -40,6 +40,8 @@ The MCP server communicates over stdio. Mount your workspace and run with `-i`:
 ```bash
 docker run -i --rm -v /path/to/workspace:/workspace ghcr.io/lukaszraczylo/filepuff-mcp:latest -workspace /workspace
 ```
+
+The image includes `git` and `ripgrep` and runs as the non-root user `filepuff` (uid 10001). The mounted workspace must be readable, and for edits writable, by that uid.
 
 Claude Code configuration (`.claude/settings.json`):
 ```json
@@ -83,7 +85,7 @@ Replace `<version>` with the actual version (e.g., `v1.0.0`).
 
 ### Prerequisites
 
-- [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) installed and in PATH
+- [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg`) installed and in PATH. Without it the server starts but does not register `file_search`. The Docker image already includes it.
 
 ### Optional Dependencies (for LSP features)
 
@@ -91,6 +93,7 @@ Replace `<version>` with the actual version (e.g., `v1.0.0`).
 - `typescript-language-server` - TypeScript/JavaScript language server
 - `pylsp` - Python language server
 - `clangd` - C/C++ language server
+- `rust-analyzer` - Rust language server
 
 ### Build from Source
 
@@ -113,10 +116,7 @@ After downloading or building the binary, configure it in Claude Code:
   "mcpServers": {
     "filepuff": {
       "command": "/usr/local/bin/mcp-filepuff",
-      "args": ["-workspace", "/path/to/your/workspace"],
-      "env": {
-        "MCP_LOG_LEVEL": "info"
-      }
+      "args": ["-workspace", "/path/to/your/workspace", "-log-level", "info"]
     }
   }
 }
@@ -124,7 +124,7 @@ After downloading or building the binary, configure it in Claude Code:
 
 2. **Restart Claude Code** to load the MCP server
 
-3. **Verify** by asking Claude: "Can you ping the filepuff server?"
+3. **Verify** by asking Claude to read a file with `file_read`, or run `mcp-filepuff -version` to check the binary.
 
 See the [Claude Code MCP documentation](https://code.claude.com/docs/en/mcp) for more details.
 
@@ -146,7 +146,7 @@ For optimal performance, keep the most frequently used tools loaded at startup a
 }
 ```
 
-This keeps `file_read`, `file_search`, and `edit_apply` immediately available while deferring less frequently used tools (`ping`, `ast_query`, `symbol_at`, `find_definition`, `find_references`).
+This keeps `file_read`, `file_search`, and `edit_apply` immediately available while deferring less frequently used tools (`ast_query`, `lsp_query`).
 
 #### System Prompt Guidance
 
@@ -156,9 +156,9 @@ Add the following to your `CLAUDE.md` to help Claude understand the available to
 You have access to filepuff MCP tools providing:
 - File reading with AST symbol summaries (file_read)
 - Fast regex search powered by ripgrep (file_search)
-- Structural code pattern matching across 9+ languages (ast_query)
-- LSP-powered go-to-definition, find-references, and symbol info (find_definition, find_references, symbol_at)
-- AST-aware file editing with syntax validation (edit_apply)
+- Structural code pattern matching across 10 languages (ast_query)
+- LSP-powered hover, go-to-definition, find-references, rename preview and diagnostics (lsp_query)
+- AST-aware file editing with syntax validation and file creation (edit_apply)
 ```
 
 ## Usage
@@ -174,29 +174,48 @@ You have access to filepuff MCP tools providing:
 - `-workspace string`: Workspace root directory (default: current directory)
 - `-log-level string`: Log level - debug, info, warn, error (default: "info")
 - `-log-file string`: Log file path (default: stderr)
+- `-version`: Print version, commit and build date, then exit
 
 ### Configuration
 
-The server can be configured via:
+Precedence, highest first: CLI flags, environment variables, config file, defaults.
 
 1. **Environment Variables**:
    - `MCP_WORKSPACE_ROOT`: Workspace root directory
-   - `MCP_LSP_TIMEOUT`: LSP timeout duration (e.g., "10m")
-   - `MCP_SEARCH_TIMEOUT`: Search timeout duration (e.g., "1m")
-   - `MCP_ENABLE_LSP`: Enable LSP features ("true"/"false")
-   - `MCP_FOLLOW_SYMLINKS`: Follow symbolic links ("true"/"false")
-   - `MCP_RESPECT_GITIGNORE`: Respect .gitignore files ("true"/"false")
-   - `MCP_ALLOW_WORKTREES`: Allow paths in git worktrees of the same repository as the workspace root, not just the launch directory ("true"/"false", default "true")
+   - `MCP_LSP_TIMEOUT`: LSP request timeout as a Go duration (default "10s", e.g., "30s" or "2m"). An unparseable value is ignored.
+   - `MCP_SEARCH_TIMEOUT`: Search timeout as a Go duration (default "30s")
+   - `MCP_ENABLE_LSP`: Set to "false" or "0" to disable LSP (default on)
+   - `MCP_FOLLOW_SYMLINKS`: Set to "false" or "0" to stop following symbolic links (default on)
+   - `MCP_RESPECT_GITIGNORE`: Set to "false" or "0" to stop respecting .gitignore files (default on)
+   - `MCP_ALLOW_WORKTREES`: Set to "false" or "0" to reject paths outside the workspace root, including git worktrees (default on)
 
-2. **Config File**: Create `.mcp-filepuff.json` in the workspace root:
+   The boolean variables can only switch a feature off. Any other value leaves the default.
+
+2. **Config File**: Create `.mcp-filepuff.json` in the workspace root. Keys and defaults:
    ```json
    {
      "enable_lsp": true,
      "follow_symlinks": true,
      "respect_gitignore": true,
-     "allow_worktrees": true
+     "allow_worktrees": true,
+     "lsp_timeout": 10000000000,
+     "search_timeout": 30000000000,
+     "max_file_size": 10485760,
+     "max_parse_size": 10485760,
+     "max_search_results": 50,
+     "max_edit_size": 102400,
+     "resource_link_threshold_bytes": 65536
    }
    ```
+   Durations in the file are integer nanoseconds. Sizes are bytes. `max_file_size`, `max_parse_size` and `max_edit_size` are capped at 100 MB and `max_search_results` at 100000. `workspace_root` in the file is ignored. The file is untrusted input: it can set `allow_worktrees` and `follow_symlinks` to `false` but never to `true`. The `formatters` key is accepted but has no effect.
+
+#### Worktrees
+
+With `allow_worktrees` on, a path outside the workspace root is allowed only when it lies in the main working tree or a linked worktree of the git repository whose top level is the workspace root. A workspace that is only a subdirectory of a repository gains nothing. The server checks that each worktree entry in the repository points back at its own `.git` file, so a forged `.git` file does not widen access.
+
+#### Protected paths
+
+`edit_apply` denies writes to `.git` and `.mcp-filepuff.json`.
 
 ### Claude Code Integration
 
@@ -244,9 +263,9 @@ When performing file operations, prefer filepuff MCP tools over built-in equival
 | Search content | `mcp__filepuff__file_search` | Grep |
 | AST pattern search | `mcp__filepuff__ast_query` | Grep/Glob |
 | Edit files | `mcp__filepuff__edit_apply` | Edit |
-| Find definitions | `mcp__filepuff__find_definition` | Grep |
-| Find references | `mcp__filepuff__find_references` | Grep |
-| Symbol info | `mcp__filepuff__symbol_at` | - |
+| Find definitions | `mcp__filepuff__lsp_query` with `action: definition` | Grep |
+| Find references | `mcp__filepuff__lsp_query` with `action: references` | Grep |
+| Symbol info | `mcp__filepuff__lsp_query` with `action: hover` | - |
 
 Benefits of filepuff tools:
 - AST-aware operations that understand code structure
@@ -269,24 +288,26 @@ To enforce filepuff usage, add permission restrictions in `.claude/settings.json
 
 ## Available Tools
 
-### `ping`
-Health check tool to verify the server is running.
-
-**Returns**: "pong"
-
----
+The server registers five tools: `file_search`, `file_read`, `ast_query`, `lsp_query` and `edit_apply`. `file_search` is registered only when ripgrep is found. `lsp_query` is registered only when LSP is enabled. Each tool also has a help resource, `filepuff://help/<tool>`, with flags and examples. See [docs/API.md](docs/API.md) for the full parameter tables.
 
 ### `file_search`
 Search for text patterns in files using ripgrep.
 
 **Parameters**:
 - `pattern` (required): The search pattern (regex by default)
-- `paths`: Paths to search in (defaults to workspace root)
+- `paths`: Paths to search in (defaults to workspace root). Paths outside the workspace root are dropped with a warning.
 - `file_types`: File types to search (e.g., ["go", "ts", "py"])
+- `globs`: ripgrep `--glob` filters (e.g., ["*.go", "!*_test.go"]). A leading `!` excludes. Absolute paths and `..` are rejected.
 - `ignore_case`: Case insensitive search
+- `include_hidden`: Search hidden files and directories (default: false). `.git` is never searched.
 - `regex`: Treat pattern as regex (default: true)
 - `context_lines`: Number of context lines around matches (default: 0)
-- `max_results`: Maximum number of results to return
+- `max_results`: Page size (default: the `max_search_results` config value, 50)
+- `cluster`: Coalesce consecutive match lines into ranges (default: false)
+- `cursor`: Pagination cursor from a truncated response
+- `verbose`: Emit a "Found N matches in M files:" preamble (default: false)
+
+Non-fatal problems appear as `[warning: ...]` lines at the top of the output.
 
 ---
 
@@ -294,12 +315,22 @@ Search for text patterns in files using ripgrep.
 Read a file's contents with optional line range and AST symbol summary. Supports token-efficient modes for AI assistants.
 
 **Parameters**:
-- `path` (required): Path to the file to read
+- `path`: Path to the file to read (required unless `paths` is given)
+- `paths`: Read several files in one call. Overrides `path`.
+- `previous_etag`: Etag from an earlier read. If the file is unchanged, the response is `[unchanged, etag: ...]` with no content.
+- `symbol_name`, `symbol_kind`: Read only the named symbol. `symbol_kind` is one of function, method, struct, class, interface, type, enum, trait, constant, module.
 - `line_start`: Starting line number (1-indexed)
 - `line_end`: Ending line number (inclusive)
 - `include_ast`: Include AST symbol summary (functions, classes, types, etc.)
 - `symbols_only`: **[Token Efficient]** Return only symbol summary without file content. Requires `include_ast=true`. Reduces token usage by ~90-98%.
-- `max_lines`: **[Token Efficient]** Maximum number of lines to return. Useful for large files where you only need a preview.
+- `mode`: `full` (default), `skeleton` (signatures with `{ ... }` stubs) or `symbols_only`. `mode=symbols_only` also turns on `include_ast`.
+- `strip`: Remove content classes before line numbering. Values: `imports`, `license`, `block_comments`. Adds a `[stripped: ...]` footer. Line numbers stay aligned to the original file.
+- `max_lines`: **[Token Efficient]** Maximum number of lines to return. Applied after `line_start`/`line_end`.
+- `no_line_numbers`, `line_number_interval`, `compact_line_numbers`, `collapse_blank_lines`: Line-number and blank-line formatting. `compact_line_numbers` defaults to true (`12│` instead of `  12│ `).
+- `force_inline`: Return content inline even above the resource-link threshold, and read a file that looks binary.
+- `max_inline_bytes`: Per-call inline threshold in bytes (default: `resource_link_threshold_bytes`, 65536). Larger output is returned as a `filepuff://read` resource link.
+
+A file with a NUL byte in its first 8192 bytes is refused as binary unless `force_inline=true`. Every response ends with an `[etag: ...]` footer.
 
 **Example Output with AST**:
 ```
@@ -342,19 +373,24 @@ Returns first 50 lines with a truncation notice if the file is longer.
 ---
 
 ### `ast_query`
-Search for AST patterns in code files using structural pattern matching.
+Search for code patterns in source files. The pattern is parsed with the target language's grammar and matched structurally.
 
 **Parameters**:
 - `pattern` (required): Code pattern with placeholders
-  - `$NAME` - capture single node
-  - `$$$ARGS` - capture multiple nodes
+  - `$NAME` - capture one node
+  - `$$$ARGS` - capture zero or more nodes
   - `$_` - wildcard (match but don't capture)
-- `language` (required): Target language (go, typescript, javascript, python, c, cpp)
+- `language` (required): Target language (go, typescript, javascript, python, c, cpp, html, vue, elixir, rust)
 - `paths`: Paths to search in
 - `name_matches`: Regex pattern to filter by name
 - `name_exact`: Exact name to match
 - `kind_in`: Node types to match (e.g., function_declaration)
-- `max_results`: Maximum number of results (default: 50)
+- `in_file`, `not_in_file`: Glob (slash path or base name) that files must, or must not, match
+- `max_results`: Maximum number of results, 1-1000 (default: 50)
+- `format`: `compact` (default), `verbose` or `location`
+- `cursor`, `verbose`: Pagination cursor and "Found N match(es):" preamble
+
+A name used twice in one pattern must bind the same text both times. If the pattern does not parse as code in the target language, the tool falls back to keyword and kind matching. The output then ends with a `[notice: pattern could not be parsed as code, ...]` line, and argument and return-type shapes are not enforced. Narrow such a query with `name_exact`, `name_matches` and `kind_in`. Hidden directories and `node_modules`, `vendor` and `bower_components` are skipped unless named in `paths`. `.gitignore` is not read.
 
 **Examples**:
 ```json
@@ -364,50 +400,48 @@ Search for AST patterns in code files using structural pattern matching.
 // Find all Python classes
 {"pattern": "class $NAME: $$$BODY", "language": "python"}
 
-// Find React components (functions starting with uppercase)
-{"pattern": "function $NAME($PROPS) { $$$BODY }", "language": "javascript", "name_matches": "^[A-Z]"}
+// Go functions outside test files
+{"pattern": "func $NAME($$$ARGS)", "language": "go", "not_in_file": "*_test.go"}
 ```
 
 ---
 
-### `symbol_at`
-Get information about the symbol at a specific position. Uses LSP when available, falls back to AST.
+### `lsp_query`
+Query a language server. Give the position as `line` and `column`, or pass `symbol_name` (optionally with `symbol_kind`) to resolve it from the AST.
 
 **Parameters**:
+- `action` (required): `hover`, `definition`, `references`, `rename` or `diagnostics`
 - `file` (required): Path to the file
-- `line` (required): Line number (1-indexed)
-- `column` (required): Column number (1-indexed)
+- `symbol_name`, `symbol_kind`: Resolve the position from a named symbol. Cannot be combined with `line`/`column`.
+- `line`, `column`: 1-indexed position. Required unless `symbol_name` is given.
+- `include_declaration`: Include the declaration (default: true). `references` only.
+- `compact`: One line per file (default: true). `references` only.
+- `new_name`: New identifier. Required for `rename`, an error for other actions.
+- `verbose`: Emit a count or header preamble (default: false)
 
----
+`rename` returns a per-file list of the edits the language server proposes and never writes them. `diagnostics` takes only `file` and waits up to 5 seconds for the server to publish. Requests time out after `lsp_timeout` (default 10s).
 
-### `find_definition`
-Find the definition of the symbol at a specific position.
-
-**Parameters**:
-- `file` (required): Path to the file
-- `line` (required): Line number (1-indexed)
-- `column` (required): Column number (1-indexed)
-
----
-
-### `find_references`
-Find all references to the symbol at a specific position.
-
-**Parameters**:
-- `file` (required): Path to the file
-- `line` (required): Line number (1-indexed)
-- `column` (required): Column number (1-indexed)
-- `include_declaration`: Include the declaration in results (default: true)
+**Examples**:
+```json
+{"action": "hover", "file": "server.go", "line": 25, "column": 10}
+{"action": "definition", "file": "server.go", "symbol_name": "NewServer"}
+{"action": "rename", "file": "types.go", "line": 5, "column": 6, "new_name": "Config"}
+{"action": "diagnostics", "file": "server.go"}
+```
 
 ---
 
 ### `edit_apply`
-Apply an edit to a file. Uses AST-aware editing for code files with syntax validation, and text-based editing for other files.
+Apply an edit to a file, or create a new one. Uses AST-aware editing for code files (Go, TypeScript, JavaScript, Python, C, C++, Rust) and text-based editing for other files. For files with a known language, an edit that adds syntax errors compared with the original is rejected.
 
 **Parameters**:
 - `file` (required): Path to the file to edit
-- `operation` (required): Edit operation (replace, insert_before, insert_after, delete)
-- `new_content`: New content (required for replace/insert operations)
+- `operation` (required): `replace`, `insert_before`, `insert_after`, `delete` or `create`
+- `new_content`: New content (required for replace, insert and create). Inserted verbatim.
+- `expected_hash`: Etag from `file_read` (at least 8 hex chars). If the file differs, the edit aborts with `file changed on disk`.
+- `response`: `count` (default, e.g. `+3 -1`), `diff` or `none`
+
+`create` writes `new_content` to a new file, creates missing parent directories, fails if the path exists and needs no selector. Writes to `.git` and `.mcp-filepuff.json` are denied.
 
 **AST-mode selectors** (for code files):
 - `selector_kind`: Node type to match (e.g., function_declaration)
@@ -415,11 +449,11 @@ Apply an edit to a file. Uses AST-aware editing for code files with syntax valid
 
 **Shared selectors**:
 - `selector_line`: Line number (1-indexed). For AST mode: narrows search. For text mode: start of line range.
-- `selector_index`: Index of the match to use if multiple matches found (default: 0)
+- `selector_index`: 0-based index of the match to use. Required when the selector matches more than once: the error lists the match lines.
 
 **Text-mode selectors** (for non-code files or explicit text matching):
 - `selector_line_end`: End line number for range selection
-- `selector_text`: Exact text to match (must be unique or use selector_index)
+- `selector_text`: Exact text to match
 - `selector_pattern`: Regex pattern to match
 
 **Example (AST mode - Go file)**:
@@ -464,22 +498,35 @@ Apply an edit to a file. Uses AST-aware editing for code files with syntax valid
 }
 ```
 
+**Example (create a file)**:
+```json
+{
+  "file": "notes/todo.md",
+  "operation": "create",
+  "new_content": "# Todo\n"
+}
+```
+
 ## Supported Languages
 
-| Language | Extensions | Search | AST | LSP | Edit |
-|----------|-----------|--------|-----|-----|------|
-| Go | .go | Yes | Yes | gopls | Yes |
-| TypeScript | .ts, .tsx | Yes | Yes | typescript-language-server | Yes |
-| JavaScript | .js, .jsx, .mjs, .cjs | Yes | Yes | typescript-language-server | Yes |
-| Python | .py, .pyw | Yes | Yes | pylsp | Yes |
-| C | .c, .h | Yes | Yes | clangd | Yes |
-| C++ | .cpp, .cc, .cxx, .hpp, .hxx | Yes | Yes | clangd | Yes |
-| HTML | .html, .htm | Yes | Yes | - | Yes |
-| Vue | .vue | Yes | Yes* | - | Yes |
-| React | .jsx, .tsx | Yes | Yes | typescript-language-server | Yes |
-| Elixir | .ex, .exs | Yes | Yes | elixir-ls | Yes |
+| Language | Extensions | ast_query | LSP | edit_apply |
+|----------|-----------|-----------|-----|------------|
+| Go | .go | Yes | gopls | AST |
+| TypeScript | .ts, .tsx, .mts, .cts | Yes | typescript-language-server | AST |
+| JavaScript | .js, .jsx, .mjs, .cjs | Yes | typescript-language-server | AST |
+| Python | .py, .pyw | Yes | pylsp | AST |
+| C | .c, .h | Yes | clangd | AST |
+| C++ | .cpp, .cc, .cxx, .hpp, .hxx, .hh | Yes | clangd | AST |
+| Rust | .rs | Yes | rust-analyzer | AST |
+| HTML | .html, .htm | Yes | - | Text |
+| Vue | .vue | Yes* | - | Text |
+| Elixir | .ex, .exs | Yes | - | Text |
+| JSON | .json | No | - | Text |
+| YAML | .yaml, .yml | No | - | Text |
 
-\* Vue uses HTML parser for template sections
+`file_search` works on any text file. AST means selectors by node kind and name. Text means selectors by text, regex or line range. Edits to files with a known language are syntax-checked.
+
+\* Vue files are parsed with the HTML grammar
 
 ## Development
 
@@ -512,6 +559,7 @@ make clean
 ```
 .
 ├── cmd/
+│   ├── docgen/             # Generates docs/API.md (make docs)
 │   └── mcp-filepuff/       # Main entry point
 ├── internal/
 │   ├── config/             # Configuration management
@@ -526,8 +574,7 @@ make clean
 ├── .github/
 │   └── workflows/          # CI configuration
 ├── Makefile               # Build automation
-├── .goreleaser.yaml       # Release configuration
-└── TODO.md                # Implementation roadmap
+└── .goreleaser.yaml       # Release configuration
 ```
 
 ## Architecture
@@ -538,8 +585,8 @@ make clean
 ┌─────────────────────────────────────────────────────────┐
 │                    MCP Server                           │
 ├─────────────────────────────────────────────────────────┤
-│  Tools: file_search, file_read, ast_query, symbol_at,  │
-│         find_definition, find_references, edit_apply, ping                 │
+│  Tools: file_search, file_read, ast_query,             │
+│         lsp_query, edit_apply                           │
 ├─────────────────────────────────────────────────────────┤
 │                    Core Engines                         │
 ├───────────┬─────────────┬────────────┬─────────────────┤
@@ -562,7 +609,7 @@ sequenceDiagram
     participant LSPSrv as LSP Server (gopls/etc)
     participant FS as File System
     
-    Client->>Server: symbol_at(file, line, col)
+    Client->>Server: lsp_query(action=hover, file, line, col)
     activate Server
     
     Server->>LSPMgr: GetServer(language)
@@ -633,7 +680,7 @@ sequenceDiagram
         Note over Edit: Find target node by<br/>kind, name, line, index
         
         Edit->>Edit: applyEdit(operation, node, content)
-        Note over Edit: Apply replace/insert/delete<br/>with indentation preservation
+        Note over Edit: Apply replace/insert/delete<br/>to the selected span
         
         Edit->>Parser: Parse(ctx, path, newContent)
         activate Parser
@@ -739,7 +786,7 @@ flowchart TB
         C -->|Search| D[file_search]
         C -->|Read| E[file_read]
         C -->|Query| F[ast_query]
-        C -->|LSP| G[symbol_at<br/>find_definition<br/>find_references]
+        C -->|LSP| G[lsp_query<br/>hover, definition, references,<br/>rename, diagnostics]
         C -->|Edit| H[edit_apply]
     end
     
@@ -782,7 +829,7 @@ choco install ripgrep
 ```
 
 #### LSP Features Not Working
-LSP features (go-to-definition, find-references, symbol-at) require language servers to be installed.
+LSP features (`lsp_query`) require language servers to be installed.
 
 **Solution**: Install the appropriate language server:
 ```bash
@@ -809,18 +856,18 @@ If AST parsing fails for code that compiles correctly, it may be a Tree-sitter g
 - Try using the `file_search` tool instead for text-based operations
 
 #### Edit Operations Fail with "syntax error"
-The edit engine validates syntax before and after edits.
+The edit engine rejects an edit that leaves the file with more syntax errors than it had before.
 
 **Solution**:
 - Ensure `new_content` is syntactically valid for the target language
-- Check that the selector matches exactly one node
+- Check that the selector matches the node you mean. If it matches several places, the error lists the lines: set `selector_index` to choose one.
 
 #### Timeout Errors
 Long-running operations may timeout.
 
 **Solution**: Configure timeout values via environment variables:
 ```bash
-export MCP_LSP_TIMEOUT="10m"      # LSP operations (default: 5m)
+export MCP_LSP_TIMEOUT="30s"      # LSP operations (default: 10s)
 export MCP_SEARCH_TIMEOUT="2m"    # Search operations (default: 30s)
 ```
 
@@ -842,13 +889,13 @@ Enable debug logging to troubleshoot issues:
 
 ### Verifying Installation
 
-Use the `ping` tool to verify the server is running correctly:
+Print the version of the binary:
 
-```json
-{"tool": "ping"}
+```bash
+mcp-filepuff -version
 ```
 
-Expected response: `"pong"`
+Then ask your MCP client to list the server's tools. Expect `file_read`, `ast_query` and `edit_apply`, plus `file_search` when ripgrep is installed and `lsp_query` when LSP is enabled.
 
 ## Telemetry
 

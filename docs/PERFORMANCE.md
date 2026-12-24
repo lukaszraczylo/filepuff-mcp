@@ -48,28 +48,11 @@ The parser cache is critical for performance as it avoids re-parsing files that 
                    Return ParseResult
 ```
 
-### Cache Statistics
-
-The parser tracks detailed statistics:
-
-```go
-type CacheStatsResult struct {
-    Hits           int64   // Number of cache hits
-    Misses         int64   // Number of cache misses
-    HitRate        float64 // Ratio of hits to total requests
-    Size           int     // Current number of cached items
-    TotalParseTime int64   // Total time spent parsing (nanoseconds)
-    ParseCount     int64   // Number of parse operations
-    AvgParseTime   int64   // Average parse time (nanoseconds)
-    LastParseTime  int64   // Most recent parse duration
-}
-```
-
 ### Cache Configuration
 
 The LRU cache holds up to **100 parsed AST trees** by default. This is sufficient for most development workflows where you interact with a subset of files.
 
-**Cache Key**: xxHash64 of file content (extremely fast, ~5GB/s)
+**Cache Key**: grammar, content length and xxHash64 of the file content. A hit also re-checks the length.
 
 **Eviction Policy**: Least Recently Used (LRU) - when the cache is full, the least recently accessed entry is evicted.
 
@@ -94,7 +77,10 @@ The LRU cache holds up to **100 parsed AST trees** by default. This is sufficien
 | Max File Size | 10 MB | - |
 | Max Parse Size | 10 MB | - |
 | Max Edit Size | 100 KB | - |
-| Max Search Results | 1000 | - |
+| Max Search Results | 50 | - |
+| Resource link threshold | 64 KiB | - |
+
+These limits have no environment variable. Set them in the config file. The config file caps each size at 100 MB and `max_search_results` at 100000.
 
 ### Configuration
 
@@ -104,35 +90,42 @@ Configure via `.mcp-filepuff.json` in workspace root:
 {
   "max_file_size": 10485760,
   "max_parse_size": 10485760,
-  "max_search_results": 1000,
-  "max_edit_size": 102400
+  "max_search_results": 50,
+  "max_edit_size": 102400,
+  "resource_link_threshold_bytes": 65536
 }
 ```
 
 ### Understanding Limits
 
 **Max File Size (10 MB)**
-- Maximum file size that can be read via `file_read`
+- Maximum size of a file read by `file_read` or edited by `edit_apply`
 - Prevents memory exhaustion with large files
 - Increase for codebases with large generated files
 
+**Max Search Results (50)**
+- Default page size of `file_search`. Pass `max_results` and `cursor` to page through more.
+
+**Resource link threshold (64 KiB)**
+- `file_read` output above this size is returned as a `filepuff://read` resource link instead of inline text. Override per call with `max_inline_bytes` or `force_inline`.
+
 **Max Parse Size (10 MB)**
 - Maximum file size for AST parsing
-- Tree-sitter parsing memory usage is ~3-5x file size
-- A 10 MB file needs ~30-50 MB RAM for parsing
 
 **Max Edit Size (100 KB)**
-- Maximum size for files being edited
-- Keeps diff generation fast
-- Prevents accidental edits to large generated files
+- Maximum size of the `new_content` of one `edit_apply` call
+- A larger `new_content` is rejected
 
 ### Token-Efficient Reading
 
 For large files, use token-efficient options:
 
 ```json
-// Get only symbol summary (~90-98% token reduction)
+// Get only symbol summary
 {"path": "large_file.go", "include_ast": true, "symbols_only": true}
+
+// Signatures only, bodies elided
+{"path": "large_file.go", "mode": "skeleton"}
 
 // Limit output lines
 {"path": "large_file.go", "max_lines": 50}
@@ -148,8 +141,8 @@ For large files, use token-efficient options:
 ### Timeout Configuration
 
 ```bash
-# LSP operation timeout (default: 5 minutes)
-export MCP_LSP_TIMEOUT="5m"
+# LSP request timeout (default: 10 seconds)
+export MCP_LSP_TIMEOUT="30s"
 
 # Search timeout (default: 30 seconds)
 export MCP_SEARCH_TIMEOUT="30s"
@@ -160,7 +153,7 @@ export MCP_SEARCH_TIMEOUT="30s"
 ```
 ┌─────────────────────────────────────────────────────────────┐
 │                     LSP Request                             │
-│              (hover, definition, references)                │
+│              (hover, definition, references, rename, diagnostics)                │
 └─────────────────────────┬───────────────────────────────────┘
                           │
                           ▼
@@ -233,24 +226,11 @@ export MCP_SEARCH_TIMEOUT="30s"
 
 | Component | Memory Pattern | Notes |
 |-----------|---------------|-------|
-| Parser Registry | Per-language parsers | ~5-10 MB per language |
-| AST Cache | LRU, 100 entries max | ~50-200 MB typically |
-| LSP Servers | External processes | ~100-500 MB per server |
-| Search (ripgrep) | Streaming | Minimal memory |
+| Parser Registry | Per-language parsers | Created on first use of a language |
+| AST Cache | LRU, 100 entries max | Holds one parse tree per distinct file content |
+| LSP Servers | External processes | One per language, memory depends on the server and project |
+| Search (ripgrep) | Streaming | Output is capped by `max_search_results` |
 | Edit Engine | Per-operation | Proportional to file size |
-
-### Memory Calculation Example
-
-For a typical Go project:
-
-```
-Base Server:           ~20 MB
-Go Parser:             ~10 MB
-AST Cache (50 files):  ~100 MB
-gopls:                 ~300 MB
-────────────────────────────────
-Total:                 ~430 MB
-```
 
 ### Reducing Memory Usage
 
@@ -258,7 +238,7 @@ Total:                 ~430 MB
    ```bash
    export MCP_ENABLE_LSP="false"
    ```
-   This saves ~100-500 MB per language server.
+   This avoids starting any language server process.
 
 2. **Reduce Cache Size**: For memory-constrained environments, you can recompile with a smaller cache size (requires code change).
 
@@ -286,41 +266,32 @@ go test -bench=. -count=5 ./internal/parser/...
 ### Available Benchmarks
 
 **Parser Benchmarks** (`internal/parser/parser_bench_test.go`):
-- `BenchmarkParseGo` - Go file parsing
-- `BenchmarkParseTypeScript` - TypeScript file parsing
-- `BenchmarkParsePython` - Python file parsing
-- `BenchmarkParseC` - C file parsing
-- `BenchmarkParseCpp` - C++ file parsing
-- `BenchmarkCacheHit` - Cache hit performance
-- `BenchmarkCacheMiss` - Cache miss performance
-- `BenchmarkContentHash` - xxHash performance
-- `BenchmarkExtractSymbols` - Symbol extraction
+- `BenchmarkParse` - parsing at 100, 1000, 5000 and 10000 lines
+- `BenchmarkParseCacheHit` - cache hit
+- `BenchmarkParseCacheMiss` - cache miss
+- `BenchmarkParseLanguages` - Go, TypeScript, Python and JavaScript
+- `BenchmarkParseComplexity` - simple functions, nested structures, complex types
+- `BenchmarkContentHash` - xxHash64 at several input sizes
+- `BenchmarkIsBinary` - binary detection
+- `BenchmarkParseWithMaxSize` - parse size limit
+- `BenchmarkConcurrentParse` - parallel parsing
 
-### Expected Performance
+**Other benchmarks**:
+- `internal/parser/cache_test.go`: `BenchmarkContentHash_xxHash`, `BenchmarkCacheHitRate`
+- `internal/query/regex_cache_test.go` and `internal/util/regex_cache_test.go`: regex compile cache
+- `pkg/fuzzy/fuzzy_test.go`: string distance and matcher benchmarks
 
-Typical benchmark results (M1 Mac):
-
-```
-BenchmarkParseGo-8           5000    220000 ns/op    45000 B/op    850 allocs/op
-BenchmarkParseTypeScript-8   3000    380000 ns/op    62000 B/op   1200 allocs/op
-BenchmarkCacheHit-8        500000      2400 ns/op      128 B/op      3 allocs/op
-BenchmarkContentHash-8    2000000       600 ns/op        0 B/op      0 allocs/op
-```
-
-Key observations:
-- Cache hits are **~100x faster** than cache misses
-- Content hashing is extremely fast (xxHash64)
-- Parsing speed varies by language complexity
+Results depend on the machine. Run the benchmarks on your own hardware and compare runs of the same build.
 
 ### Profiling
 
 ```bash
 # CPU profiling
-go test -bench=BenchmarkParseGo -cpuprofile=cpu.prof ./internal/parser/...
+go test -bench=BenchmarkParseLanguages -cpuprofile=cpu.prof ./internal/parser/...
 go tool pprof cpu.prof
 
 # Memory profiling
-go test -bench=BenchmarkParseGo -memprofile=mem.prof ./internal/parser/...
+go test -bench=BenchmarkParseLanguages -memprofile=mem.prof ./internal/parser/...
 go tool pprof mem.prof
 
 # Generate flame graph (requires pprof)
@@ -336,7 +307,7 @@ go tool pprof -http=:8080 cpu.prof
 ```bash
 # Essential configuration
 export MCP_WORKSPACE_ROOT="/path/to/workspace"
-export MCP_LSP_TIMEOUT="5m"
+export MCP_LSP_TIMEOUT="10s"
 export MCP_SEARCH_TIMEOUT="30s"
 export MCP_ENABLE_LSP="true"
 
@@ -357,13 +328,7 @@ export MCP_RESPECT_GITIGNORE="true"
 
 ### Health Monitoring
 
-Use the `ping` tool to verify server health:
-
-```json
-{"tool": "ping"}
-```
-
-Expected response: `"pong"`
+Run `mcp-filepuff -version` to check the binary. Start the server with `-log-level info` and read its log output for startup errors.
 
 ### Performance Checklist
 
