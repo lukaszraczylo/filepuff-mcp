@@ -186,13 +186,15 @@ The server can be configured via:
    - `MCP_ENABLE_LSP`: Enable LSP features ("true"/"false")
    - `MCP_FOLLOW_SYMLINKS`: Follow symbolic links ("true"/"false")
    - `MCP_RESPECT_GITIGNORE`: Respect .gitignore files ("true"/"false")
+   - `MCP_ALLOW_WORKTREES`: Allow paths in git worktrees of the same repository as the workspace root, not just the launch directory ("true"/"false", default "true")
 
 2. **Config File**: Create `.mcp-filepuff.json` in the workspace root:
    ```json
    {
      "enable_lsp": true,
      "follow_symlinks": true,
-     "respect_gitignore": true
+     "respect_gitignore": true,
+     "allow_worktrees": true
    }
    ```
 

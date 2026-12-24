@@ -24,6 +24,7 @@ type Config struct {
 	EnableLSP                  bool              `json:"enable_lsp"`
 	FollowSymlinks             bool              `json:"follow_symlinks"`
 	RespectGitignore           bool              `json:"respect_gitignore"`
+	AllowWorktrees             bool              `json:"allow_worktrees"`
 	ResourceLinkThresholdBytes int               `json:"resource_link_threshold_bytes"`
 }
 
@@ -52,6 +53,7 @@ func Default() *Config {
 		Formatters:                 make(map[string]string),
 		FollowSymlinks:             true,
 		RespectGitignore:           true,
+		AllowWorktrees:             true,
 		ResourceLinkThresholdBytes: DefaultResourceLinkThresholdBytes,
 	}
 }
@@ -139,6 +141,10 @@ func (c *Config) loadFromEnv() {
 	if v := os.Getenv("MCP_RESPECT_GITIGNORE"); v == "false" || v == "0" {
 		c.RespectGitignore = false
 	}
+
+	if v := os.Getenv("MCP_ALLOW_WORKTREES"); v == "false" || v == "0" {
+		c.AllowWorktrees = false
+	}
 }
 
 // IsPathAllowed checks if a path is within the workspace root.
@@ -200,7 +206,105 @@ func (c *Config) IsPathAllowed(path string) bool {
 	// Check if the path is within workspace (doesn't start with ..)
 	// This prevents both "../" attacks and symlink bypasses
 	// The workspace root itself (rel == ".") is a valid, allowed path
-	return !strings.HasPrefix(rel, "..")
+	if !strings.HasPrefix(rel, "..") {
+		return true
+	}
+
+	// Outside the workspace root. With worktree awareness on, allow the path when it
+	// shares a git common directory with the workspace root — i.e. it is the same
+	// repository's main tree or one of its linked worktrees (sibling directories).
+	if c.AllowWorktrees {
+		return c.allowedAsWorktree(absRoot, absPath)
+	}
+	return false
+}
+
+// allowedAsWorktree reports whether absPath belongs to the same git repository as
+// the workspace root. A repository's main working tree and all of its linked
+// worktrees share a single git common directory, so equal common directories mean
+// the path is part of the same project even though it lives outside the workspace
+// root. Returns false when either location is not inside a git repository.
+func (c *Config) allowedAsWorktree(absRoot, absPath string) bool {
+	rootCommon, ok := gitCommonDir(absRoot)
+	if !ok {
+		return false
+	}
+	// absPath may be a file or may not exist yet (new file); start from the nearest
+	// directory.
+	startDir := absPath
+	if info, err := os.Stat(absPath); err != nil || !info.IsDir() {
+		startDir = filepath.Dir(absPath)
+	}
+	pathCommon, ok := gitCommonDir(startDir)
+	if !ok {
+		return false
+	}
+	return pathCommon == rootCommon
+}
+
+// gitCommonDir returns the resolved git common directory owning startDir, walking
+// up the tree until a .git entry is found. A directory .git belongs to a main
+// working tree; a file .git ("gitdir: <path>") belongs to a linked worktree whose
+// common directory is named by the commondir file in its git directory. Returns
+// ok=false when startDir is not inside a git repository.
+func gitCommonDir(startDir string) (string, bool) {
+	dir := startDir
+	for {
+		gitPath := filepath.Join(dir, ".git")
+		if info, err := os.Stat(gitPath); err == nil {
+			if info.IsDir() {
+				return resolveDir(gitPath), true
+			}
+			return commonDirFromGitFile(gitPath, dir)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return "", false // reached the filesystem root
+		}
+		dir = parent
+	}
+}
+
+// commonDirFromGitFile resolves the git common directory referenced by a linked
+// worktree's .git file (worktreeDir/.git, content "gitdir: <path>").
+func commonDirFromGitFile(gitFile, worktreeDir string) (string, bool) {
+	data, err := os.ReadFile(gitFile)
+	if err != nil {
+		return "", false
+	}
+	gitDir, ok := strings.CutPrefix(strings.TrimSpace(string(data)), "gitdir:")
+	if !ok {
+		return "", false
+	}
+	gitDir = strings.TrimSpace(gitDir)
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(worktreeDir, gitDir)
+	}
+	// The common directory is named by gitDir/commondir (relative to gitDir),
+	// defaulting to gitDir itself when that file is absent.
+	common := gitDir
+	if cd, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
+		rel := strings.TrimSpace(string(cd))
+		if !filepath.IsAbs(rel) {
+			rel = filepath.Join(gitDir, rel)
+		}
+		common = rel
+	}
+	return resolveDir(common), true
+}
+
+// resolveDir returns the absolute, symlink-resolved form of p, matching the
+// canonicalisation IsPathAllowed applies to the workspace root so comparisons are
+// consistent.
+func resolveDir(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		abs = p
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved
+	}
+	return abs
 }
 
 // Validate validates the configuration and returns an error if invalid.
