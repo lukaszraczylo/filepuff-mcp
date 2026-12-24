@@ -281,6 +281,17 @@ func NewEditValidationError(file string, cause error) *StructuredError {
 		WithRemediation("Review the edit operation and ensure it produces valid syntax. The file was not modified.")
 }
 
+// NewInvalidConfig creates an error for a configuration value that cannot be used.
+func NewInvalidConfig(message string) *StructuredError {
+	return New(ErrInvalidConfig, message).
+		WithRemediation("Fix the value in the environment, the CLI flags or .mcp-filepuff.json")
+}
+
+// NewEditFailed reports an edit failure that has no more specific code.
+func NewEditFailed(cause error) *StructuredError {
+	return New(ErrEditFailed, "edit failed: "+SanitizeError(cause))
+}
+
 // NewFileNotFoundError creates an error for missing files.
 func NewFileNotFoundError(file string) *StructuredError {
 	return New(ErrFileNotFound, fmt.Sprintf("file not found: %s", file)).

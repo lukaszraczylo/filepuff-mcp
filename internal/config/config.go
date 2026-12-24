@@ -10,6 +10,7 @@ import (
 	"time"
 
 	json "github.com/goccy/go-json"
+	ferrors "github.com/lukaszraczylo/mcp-filepuff/pkg/errors"
 	"github.com/lukaszraczylo/mcp-filepuff/pkg/protocol"
 )
 
@@ -113,6 +114,9 @@ func Load(workspaceRoot string) (*Config, error) {
 	// Override from environment variables
 	cfg.loadFromEnv()
 
+	if err := cfg.Validate(); err != nil {
+		return nil, err
+	}
 	return cfg, nil
 }
 
@@ -485,34 +489,26 @@ func resolveDir(p string) string {
 // - LSPTimeout must be positive
 // - WorkspaceRoot must exist (when not empty)
 func (c *Config) Validate() error {
-	// Validate MaxFileSize
 	if c.MaxFileSize <= 0 {
-		return fmt.Errorf("max_file_size must be positive, got %d", c.MaxFileSize)
+		return ferrors.NewInvalidConfig(fmt.Sprintf("max_file_size must be positive, got %d", c.MaxFileSize))
 	}
-
-	// Validate MaxParseSize
 	if c.MaxParseSize <= 0 {
-		return fmt.Errorf("max_parse_size must be positive, got %d", c.MaxParseSize)
+		return ferrors.NewInvalidConfig(fmt.Sprintf("max_parse_size must be positive, got %d", c.MaxParseSize))
 	}
-
-	// Validate LSPTimeout
 	if c.LSPTimeout <= 0 {
-		return fmt.Errorf("lsp_timeout must be positive, got %v", c.LSPTimeout)
+		return ferrors.NewInvalidConfig(fmt.Sprintf("lsp_timeout must be positive, got %v", c.LSPTimeout))
 	}
-
-	// Validate WorkspaceRoot exists
 	if c.WorkspaceRoot != "" {
 		info, err := os.Stat(c.WorkspaceRoot)
 		if err != nil {
 			if os.IsNotExist(err) {
-				return fmt.Errorf("workspace_root does not exist: %s", c.WorkspaceRoot)
+				return ferrors.NewInvalidConfig(fmt.Sprintf("workspace_root does not exist: %s", c.WorkspaceRoot))
 			}
-			return fmt.Errorf("cannot access workspace_root: %w", err)
+			return ferrors.Wrap(ferrors.ErrInvalidConfig, "cannot access workspace_root", err)
 		}
 		if !info.IsDir() {
-			return fmt.Errorf("workspace_root is not a directory: %s", c.WorkspaceRoot)
+			return ferrors.NewInvalidConfig(fmt.Sprintf("workspace_root is not a directory: %s", c.WorkspaceRoot))
 		}
 	}
-
 	return nil
 }
