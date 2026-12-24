@@ -3,17 +3,11 @@ force:
   existing: true
   strict: false
   minor: 1
+matching: regex
 wording:
   patch:
-    - update
-    - initial
-    - fix
-    - chore
-    - docs
-    - test
+    - '(?m)^(fix|perf|chore|docs|test|style|ci|build|update|initial)(\([^)]*\))?!?:'
   minor:
-    - release
-    - refactor
+    - '(?m)^(feat|refactor|release)(\([^)]*\))?!?:'
   major:
-    - breaking
-    - major
+    - '(?mi)^semver-major:'
