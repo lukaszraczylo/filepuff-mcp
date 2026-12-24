@@ -2,13 +2,19 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
+	xxhash "github.com/cespare/xxhash/v2"
 	"github.com/lukaszraczylo/mcp-filepuff/internal/config"
+	"github.com/lukaszraczylo/mcp-filepuff/internal/cursor"
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
@@ -517,19 +523,13 @@ func TestEtagPreviousEtagShortCircuit(t *testing.T) {
 }
 
 func TestEtagOldLongEtagStillWorks(t *testing.T) {
-	// Simulate old client sending 16-char etag: should still short-circuit via prefix match.
+	// An old client sending the real 16-char etag must still short-circuit.
 	tmpDir := t.TempDir()
 	srv := newTestServer(t, tmpDir)
 
 	f := writeFile(t, tmpDir, "test.go", "package main\n")
 
-	// Get the 8-char etag
-	out1 := callRead(t, srv, map[string]interface{}{"path": f})
-	idx := strings.Index(out1, "[etag: ")
-	shortEtag := out1[idx+7 : idx+7+8]
-
-	// Construct a fake 16-char etag that starts with the short one
-	fakeOldEtag := shortEtag + "00000000"
+	fakeOldEtag := fmt.Sprintf("%016x", xxhash.Sum64([]byte("package main\n")))
 
 	out2 := callRead(t, srv, map[string]interface{}{
 		"path":          f,
@@ -825,7 +825,7 @@ func TestResourceLinkStaleEtagRejection(t *testing.T) {
 	// Fetch the resource using the stale URI — should error.
 	req := mcp.ReadResourceRequest{}
 	req.Params.URI = link.URI
-	_, err := srv.handleReadResource(req)
+	_, err := srv.handleReadResource(context.Background(), req)
 	if err == nil {
 		t.Fatal("expected error for stale etag, got nil")
 	}
@@ -887,7 +887,7 @@ func TestHandleReadResource_ValidFetch(t *testing.T) {
 
 	req := mcp.ReadResourceRequest{}
 	req.Params.URI = link.URI
-	contents, err := srv.handleReadResource(req)
+	contents, err := srv.handleReadResource(context.Background(), req)
 	if err != nil {
 		t.Fatalf("handleReadResource error: %v", err)
 	}
@@ -931,5 +931,251 @@ func TestResourceLinkMIMEType(t *testing.T) {
 				t.Errorf("%s: MIMEType = %q, want %q", c.name, link.MIMEType, c.wantMIME)
 			}
 		})
+	}
+}
+
+// readErr calls file_read and returns the error text, failing if the call succeeds.
+func readErr(t *testing.T, srv *Server, args map[string]interface{}) string {
+	t.Helper()
+	res := callReadResult(t, srv, args)
+	if !res.IsError {
+		t.Fatalf("expected error result, got %v", res.Content)
+	}
+	return res.Content[0].(mcp.TextContent).Text
+}
+
+func TestReadLineRangeValidation(t *testing.T) {
+	srv := newTestServer(t, t.TempDir())
+	f := writeFile(t, srv.cfg.WorkspaceRoot, "r.txt", "a\nb\nc\n")
+	tests := []struct {
+		name string
+		args map[string]interface{}
+		want string
+	}{
+		{"line_end zero", map[string]interface{}{"line_end": 0}, "line_end must be >= 1"},
+		{"line_end negative", map[string]interface{}{"line_end": -3}, "line_end must be >= 1"},
+		{"line_start negative", map[string]interface{}{"line_start": -1}, "line_start must be >= 1"},
+		{"beyond eof", map[string]interface{}{"line_start": 10}, "3 lines"},
+		{"start after end", map[string]interface{}{"line_start": 3, "line_end": 2}, "after line_end"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.args["path"] = f
+			if got := readErr(t, srv, tt.args); !strings.Contains(got, tt.want) {
+				t.Errorf("error %q should contain %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestReadNoPhantomLineAndEmptyFile(t *testing.T) {
+	srv := newTestServer(t, t.TempDir())
+	root := srv.cfg.WorkspaceRoot
+	out := callRead(t, srv, map[string]interface{}{"path": writeFile(t, root, "a.txt", "a\nb\n")})
+	if strings.Contains(out, "3│") {
+		t.Errorf("phantom third line: %q", out)
+	}
+	empty := callRead(t, srv, map[string]interface{}{"path": writeFile(t, root, "e.txt", "")})
+	if strings.Contains(empty, "│") {
+		t.Errorf("empty file shows a numbered line: %q", empty)
+	}
+}
+
+func TestReadCRLFConsistentAcrossSizes(t *testing.T) {
+	srv := newTestServer(t, t.TempDir())
+	root := srv.cfg.WorkspaceRoot
+	small := callRead(t, srv, map[string]interface{}{"path": writeFile(t, root, "s.txt", "a\r\nb\r\n")})
+	big := callRead(t, srv, map[string]interface{}{"path": writeFile(t, root, "b.txt", strings.Repeat("x", 1<<20)+"\r\nb\r\n"), "line_start": 2})
+	for name, out := range map[string]string{"small": small, "big": big} {
+		if strings.Contains(out, "\r") {
+			t.Errorf("%s output keeps CR: %q", name, out)
+		}
+	}
+}
+
+func TestReadPreviousEtagMinLength(t *testing.T) {
+	srv := newTestServer(t, t.TempDir())
+	f := writeFile(t, srv.cfg.WorkspaceRoot, "p.txt", "hello\n")
+	full := fmt.Sprintf("%016x", xxhash.Sum64([]byte("hello\n")))
+	tests := []struct {
+		name string
+		prev string
+		same bool
+	}{
+		{"8 char", full[:8], true},
+		{"16 char", full, true},
+		{"short prefix", full[:3], false},
+		{"longer garbage with etag prefix", full[:8] + "zzzzzzzzzzzz", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			out := callRead(t, srv, map[string]interface{}{"path": f, "previous_etag": tt.prev})
+			if got := strings.Contains(out, "[unchanged"); got != tt.same {
+				t.Errorf("unchanged=%v want %v: %q", got, tt.same, out)
+			}
+		})
+	}
+}
+
+func TestReadRejectsNonRegularAndBinary(t *testing.T) {
+	srv := newTestServer(t, t.TempDir())
+	root := srv.cfg.WorkspaceRoot
+	if got := readErr(t, srv, map[string]interface{}{"path": root}); !strings.Contains(got, "directory") {
+		t.Errorf("directory error = %q", got)
+	}
+	fifo := filepath.Join(root, "pipe")
+	if err := syscall.Mkfifo(fifo, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := readErr(t, srv, map[string]interface{}{"path": fifo}); !strings.Contains(got, "not a regular file") {
+		t.Errorf("fifo error = %q", got)
+	}
+	bin := writeFile(t, root, "x.bin", "ab\x00cd")
+	if got := readErr(t, srv, map[string]interface{}{"path": bin}); !strings.Contains(got, "binary file") {
+		t.Errorf("binary error = %q", got)
+	}
+	if out := callRead(t, srv, map[string]interface{}{"path": bin, "force_inline": true}); !strings.Contains(out, "ab") {
+		t.Errorf("force_inline read failed: %q", out)
+	}
+}
+
+func TestReadBatchLimitsAndDedup(t *testing.T) {
+	srv := newTestServer(t, t.TempDir())
+	root := srv.cfg.WorkspaceRoot
+	a := writeFile(t, root, "a.txt", "same\n")
+	b := writeFile(t, root, "b.txt", "same\n")
+	out := callRead(t, srv, map[string]interface{}{"paths": []interface{}{a, b}})
+	if !strings.Contains(out, "duplicate of "+a) {
+		t.Errorf("expected dedup, got %q", out)
+	}
+	many := make([]interface{}, maxBatchPaths+1)
+	for i := range many {
+		many[i] = a
+	}
+	if got := readErr(t, srv, map[string]interface{}{"paths": many}); !strings.Contains(got, "too many paths") {
+		t.Errorf("path cap error = %q", got)
+	}
+}
+
+func TestReadStripKeepsOriginalLineNumbersAndRejectsUnknownFlag(t *testing.T) {
+	srv := newTestServer(t, t.TempDir())
+	f := writeFile(t, srv.cfg.WorkspaceRoot, "m.go", "package m\n\nimport \"fmt\"\n\nvar X = fmt.Sprint(1)\n")
+	out := callRead(t, srv, map[string]interface{}{"path": f, "strip": []interface{}{"imports"}})
+	if !strings.Contains(out, "5│var X") {
+		t.Errorf("original line number lost: %q", out)
+	}
+	got := readErr(t, srv, map[string]interface{}{"path": f, "strip": []interface{}{"bogus"}})
+	if !strings.Contains(got, "valid: imports, license, block_comments") {
+		t.Errorf("unknown flag error = %q", got)
+	}
+}
+
+func TestSkeletonFallbackNotice(t *testing.T) {
+	srv := newTestServer(t, t.TempDir())
+	f := writeFile(t, srv.cfg.WorkspaceRoot, "plain.zzz", "text\n")
+	out := callRead(t, srv, map[string]interface{}{"path": f, "mode": "skeleton"})
+	if !strings.Contains(out, "1│text") {
+		t.Errorf("fallback should show full content: %q", out)
+	}
+}
+
+func TestSearchCursorHashAndPastEnd(t *testing.T) {
+	if _, err := exec.LookPath("rg"); err != nil {
+		t.Skip("rg not installed")
+	}
+	root := t.TempDir()
+	cfg := &config.Config{
+		WorkspaceRoot: root,
+		MaxFileSize:   config.DefaultMaxFileSize,
+		MaxParseSize:  config.DefaultMaxParseSize,
+		SearchTimeout: 30 * time.Second,
+	}
+	srv, err := New(cfg, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, root, "s.txt", "needle one\nneedle two\nneedle three\n")
+	search := func(args map[string]interface{}) string {
+		args["pattern"] = "needle"
+		args["paths"] = []interface{}{root}
+		req := mcp.CallToolRequest{}
+		req.Params.Arguments = args
+		res, err := srv.handleFileSearch(context.Background(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Content[0].(mcp.TextContent).Text
+	}
+	first := search(map[string]interface{}{"max_results": 1})
+	i := strings.Index(first, "[cursor: ")
+	if i < 0 {
+		t.Fatalf("no cursor in %q", first)
+	}
+	cur := first[i+len("[cursor: "):]
+	cur = cur[:strings.IndexAny(cur, ",]")]
+	if got := search(map[string]interface{}{"max_results": 1, "include_hidden": true, "cursor": cur}); !strings.Contains(got, "different query") {
+		t.Errorf("include_hidden change should invalidate cursor: %q", got)
+	}
+	if got := search(map[string]interface{}{"max_results": 2, "cursor": cur}); !strings.Contains(got, "different query") {
+		t.Errorf("max_results change should invalidate cursor: %q", got)
+	}
+	_, hash, err := cursor.Decode(cur)
+	if err != nil {
+		t.Fatal(err)
+	}
+	past := cursor.Encode(99, hash)
+	if got := search(map[string]interface{}{"max_results": 1, "cursor": past}); !strings.Contains(got, "cursor past end (3 results)") {
+		t.Errorf("past-end message = %q", got)
+	}
+}
+
+func TestReadResourceURIRoundTrip(t *testing.T) {
+	srv := newTestServer(t, t.TempDir())
+	root := srv.cfg.WorkspaceRoot
+	for _, name := range []string{"sp ace.txt", "q?x.txt", "h#sh.txt", "pct%41.txt"} {
+		t.Run(name, func(t *testing.T) {
+			f := writeFile(t, root, name, "body "+name)
+			uri := buildReadResourceURI(f, "deadbeef")
+			if strings.ContainsAny(strings.SplitN(uri, "?", 2)[0], " #") || strings.Count(uri, "?") != 1 {
+				t.Fatalf("URI not escaped: %q", uri)
+			}
+			req := mcp.ReadResourceRequest{}
+			req.Params.URI = buildReadResourceURI(f, "")
+			got, err := srv.handleReadResource(context.Background(), req)
+			if err != nil {
+				t.Fatalf("read %q: %v", req.Params.URI, err)
+			}
+			if tc := got[0].(mcp.TextResourceContents); tc.Text != "body "+name {
+				t.Errorf("text = %q", tc.Text)
+			}
+		})
+	}
+}
+
+func TestReadResourceBinaryTooLargeAndCancelled(t *testing.T) {
+	srv := newTestServer(t, t.TempDir())
+	root := srv.cfg.WorkspaceRoot
+	req := mcp.ReadResourceRequest{}
+
+	req.Params.URI = buildReadResourceURI(writeFile(t, root, "b.bin", "a\x00b"), "")
+	got, err := srv.handleReadResource(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got[0].(mcp.BlobResourceContents); !ok {
+		t.Errorf("binary should be a blob, got %T", got[0])
+	}
+
+	srv.cfg.MaxFileSize = 4
+	req.Params.URI = buildReadResourceURI(writeFile(t, root, "big.txt", "123456789"), "")
+	if _, err := srv.handleReadResource(context.Background(), req); err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Errorf("size cap error = %v", err)
+	}
+	srv.cfg.MaxFileSize = 1 << 20
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := srv.handleReadResource(ctx, req); err == nil {
+		t.Error("cancelled ctx should error")
 	}
 }

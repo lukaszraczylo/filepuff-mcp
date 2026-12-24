@@ -2,10 +2,11 @@ package server
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"net/url"
-	"os"
 	"strings"
+	"unicode/utf8"
 
 	xxhash "github.com/cespare/xxhash/v2"
 	"github.com/mark3labs/mcp-go/mcp"
@@ -88,65 +89,64 @@ func (s *Server) registerReadResource() {
 				"Fetch when file_read returns a ResourceLink instead of inlining content. "+
 				"URI: filepuff://read/<path>?etag=<etag>"),
 		),
-		func(_ context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
-			return s.handleReadResource(req)
+		func(ctx context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+			return s.handleReadResource(ctx, req)
 		},
 	)
 }
 
 // handleReadResource is the resource handler for filepuff://read/{+path} URIs.
-func (s *Server) handleReadResource(req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+// The path part is percent-encoded; the etag query is optional.
+func (s *Server) handleReadResource(ctx context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
 	rawURI := req.Params.URI
-
-	// Parse path and etag from the URI.
-	// URI shape: filepuff://read/<path>[?etag=<hex>]
-	const scheme = "filepuff://read/"
-	if !strings.HasPrefix(rawURI, scheme) {
+	if !strings.HasPrefix(rawURI, readResourceScheme) {
 		return nil, fmt.Errorf("invalid read resource URI: %s", rawURI)
 	}
-	rest := rawURI[len(scheme):]
+	rest := rawURI[len(readResourceScheme):]
 
-	// Split off query string to get the path.
-	filePath := rest
+	rawPath, rawQuery, hasQuery := strings.Cut(rest, "?")
 	var expectedEtag string
-	if qIdx := strings.IndexByte(rest, '?'); qIdx >= 0 {
-		filePath = rest[:qIdx]
-		qs, err := url.ParseQuery(rest[qIdx+1:])
-		if err == nil {
-			expectedEtag = qs.Get("etag")
+	if hasQuery {
+		qs, err := url.ParseQuery(rawQuery)
+		if err != nil {
+			return nil, fmt.Errorf("invalid read resource query: %w", err)
 		}
+		expectedEtag = qs.Get("etag")
 	}
 
+	filePath, err := url.PathUnescape(rawPath)
+	if err != nil {
+		return nil, fmt.Errorf("invalid read resource path: %w", err)
+	}
 	if filePath == "" {
 		return nil, fmt.Errorf("read resource URI missing path")
 	}
-
-	filePath = s.cfg.ResolvePath(filePath)
-	if !s.cfg.IsPathAllowed(filePath) {
-		return nil, fmt.Errorf("path is outside workspace root")
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("request cancelled: %w", err)
 	}
 
-	content, err := os.ReadFile(filePath)
+	content, err := s.loadFileForRead(filePath, true)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, fmt.Errorf("file not found: %s", filePath)
-		}
-		if os.IsPermission(err) {
-			return nil, fmt.Errorf("permission denied: %s", filePath)
-		}
-		return nil, fmt.Errorf("error reading file: %s", filePath)
+		return nil, err
 	}
 
-	// Validate etag if provided — detect stale references.
 	if expectedEtag != "" {
 		fullHash := fmt.Sprintf("%016x", xxhash.Sum64(content))
-		currentEtag := fullHash[:8]
-		if expectedEtag != currentEtag && !strings.HasPrefix(fullHash, expectedEtag) && !strings.HasPrefix(expectedEtag, currentEtag) {
-			return nil, fmt.Errorf("file changed since ResourceLink was issued (expected etag %s, got %s); re-run file_read to get fresh content", expectedEtag, currentEtag)
+		if !etagMatches(expectedEtag, fullHash) {
+			return nil, fmt.Errorf("file changed since ResourceLink was issued (expected etag %s, got %s); re-run file_read to get fresh content", expectedEtag, fullHash[:etagLen])
 		}
 	}
 
 	mimeType := detectMIMEType(filePath)
+	if hasNUL(content) || !utf8.Valid(content) {
+		return []mcp.ResourceContents{
+			mcp.BlobResourceContents{
+				URI:      rawURI,
+				MIMEType: "application/octet-stream",
+				Blob:     base64.StdEncoding.EncodeToString(content),
+			},
+		}, nil
+	}
 	return []mcp.ResourceContents{
 		mcp.TextResourceContents{
 			URI:      rawURI,

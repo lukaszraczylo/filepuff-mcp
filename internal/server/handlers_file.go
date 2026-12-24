@@ -2,11 +2,12 @@
 package server
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"fmt"
+	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -28,6 +29,25 @@ const (
 	// maxSymbolSuggestions caps how many "did you mean" names are listed.
 	maxSymbolSuggestions = 3
 )
+
+// File-read limits.
+const (
+	// binarySniffBytes is how much of a file is scanned for NUL bytes.
+	binarySniffBytes = 8192
+	// maxBatchPaths caps the number of paths in one batch read.
+	maxBatchPaths = 100
+	// maxBatchBytes caps the total rendered output of one batch read.
+	maxBatchBytes = 4 * 1024 * 1024
+	// minEtagPrefix is the shortest previous_etag accepted.
+	minEtagPrefix = 8
+	// etagLen is the length of the short etag shown to clients.
+	etagLen = 8
+	// readResourceScheme is the URI prefix of read resources.
+	readResourceScheme = "filepuff://read/"
+)
+
+// validStripFlags lists every accepted strip flag.
+var validStripFlags = []parser.StripFlag{parser.StripImports, parser.StripLicense, parser.StripBlockComments}
 
 // handleFileSearch handles the file_search tool.
 func (s *Server) handleFileSearch(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -69,14 +89,19 @@ func (s *Server) handleFileSearch(ctx context.Context, request mcp.CallToolReque
 
 	cursorStr := request.GetString("cursor", "")
 
+	includeHidden := request.GetBool("include_hidden", false)
+
 	// Compute query hash for cursor validation.
 	queryHash := cursor.HashParams(map[string]string{
-		"pattern":       pattern,
-		"paths":         strings.Join(paths, ","),
-		"file_types":    strings.Join(fileTypes, ","),
-		"ignore_case":   strconv.FormatBool(ignoreCase),
-		"regex":         strconv.FormatBool(regex),
-		"context_lines": strconv.Itoa(contextLines),
+		"pattern":        pattern,
+		"paths":          strings.Join(paths, "\x00"),
+		"file_types":     strings.Join(fileTypes, "\x00"),
+		"ignore_case":    strconv.FormatBool(ignoreCase),
+		"regex":          strconv.FormatBool(regex),
+		"context_lines":  strconv.Itoa(contextLines),
+		"include_hidden": strconv.FormatBool(includeHidden),
+		"max_results":    strconv.Itoa(maxResults),
+		"cluster":        strconv.FormatBool(cluster),
 	})
 
 	// Resolve cursor offset.
@@ -107,7 +132,7 @@ func (s *Server) handleFileSearch(ctx context.Context, request mcp.CallToolReque
 		Regex:         regex,
 		ContextLines:  contextLines,
 		MaxResults:    rgMaxResults,
-		IncludeHidden: request.GetBool("include_hidden", false),
+		IncludeHidden: includeHidden,
 	}
 
 	results, err := s.searcher.Search(ctx, req)
@@ -121,8 +146,7 @@ func (s *Server) handleFileSearch(ctx context.Context, request mcp.CallToolReque
 		results.Results = results.Results[offset:]
 		results.Truncated = false // will re-evaluate below
 	} else if offset > 0 {
-		results.Results = nil
-		results.Truncated = false
+		return mcp.NewToolResultText(fmt.Sprintf("cursor past end (%d results)", len(results.Results))), nil
 	}
 
 	// Apply in-process max_results cap and compute cursor footer.
@@ -196,31 +220,32 @@ func (s *Server) handleFileRead(ctx context.Context, request mcp.CallToolRequest
 	}
 
 	// Batch mode: paths[] takes precedence over path.
-	// NOTE: batch reads are always inlined — mixing dedup + resource_links is
-	// too complex and the savings are unclear for multi-file calls.
+	// Batch reads are always inlined: mixing dedup and resource links is too
+	// complex and the savings are unclear for multi-file calls.
 	if paths := request.GetStringSlice("paths", nil); len(paths) > 0 {
+		if len(paths) > maxBatchPaths {
+			return mcp.NewToolResultError(fmt.Sprintf("too many paths (%d, max %d)", len(paths), maxBatchPaths)), nil
+		}
 		var output strings.Builder
-		// Dedup: track etag -> first path that produced it.
-		seenEtag := make(map[string]string) // etag -> first path
+		seenHash := make(map[string]string) // full content hash -> first path
 		for i, p := range paths {
+			if output.Len() >= maxBatchBytes {
+				fmt.Fprintf(&output, "\n[batch output limit reached (%d bytes): %d paths not read]\n", maxBatchBytes, len(paths)-i)
+				break
+			}
 			if i > 0 {
 				output.WriteString("\n")
 			}
-			result, err := s.readOneFile(ctx, request, p)
+			result, hash, err := s.readOneFile(ctx, request, p)
 			if err != nil {
 				fmt.Fprintf(&output, "--- %s ---\n[error: %s]\n", p, errors.SanitizeError(err))
 				continue
 			}
-			// Extract etag from result footer for dedup check.
-			etag := extractEtag(result)
-			if etag != "" {
-				if firstPath, seen := seenEtag[etag]; seen {
-					// Duplicate content: emit pointer instead of full content.
-					fmt.Fprintf(&output, "--- %s ---\n[duplicate of %s, etag: %s]\n", p, firstPath, etag)
-					continue
-				}
-				seenEtag[etag] = p
+			if firstPath, seen := seenHash[hash]; seen {
+				fmt.Fprintf(&output, "--- %s ---\n[duplicate of %s, etag: %s]\n", p, firstPath, extractEtag(result))
+				continue
 			}
+			seenHash[hash] = p
 			fmt.Fprintf(&output, "--- %s ---\n%s", p, result)
 		}
 		return mcp.NewToolResultText(output.String()), nil
@@ -231,7 +256,7 @@ func (s *Server) handleFileRead(ctx context.Context, request mcp.CallToolRequest
 		return mcp.NewToolResultError("path or paths is required"), nil
 	}
 
-	result, err := s.readOneFile(ctx, request, path)
+	result, _, err := s.readOneFile(ctx, request, path)
 	if err != nil {
 		return mcp.NewToolResultError(errors.SanitizeError(err)), nil
 	}
@@ -273,10 +298,11 @@ func (s *Server) handleFileRead(ctx context.Context, request mcp.CallToolRequest
 
 // buildReadResourceURI constructs the filepuff://read URI for a file + etag pair.
 func buildReadResourceURI(path, etag string) string {
+	uri := readResourceScheme + (&url.URL{Path: path}).EscapedPath()
 	if etag == "" {
-		return "filepuff://read/" + path
+		return uri
 	}
-	return "filepuff://read/" + path + "?etag=" + etag
+	return uri + "?" + url.Values{"etag": {etag}}.Encode()
 }
 
 // detectMIMEType returns a best-effort MIME type for the given file path.
@@ -361,15 +387,15 @@ func (s *Server) resolveLineNumberOpts(request mcp.CallToolRequest) lineNumberOp
 	return opts
 }
 
-// applyStrip applies strip flags to the selected line range and returns the
-// possibly-rewritten lines, new bounds, and a stripped-footer annotation.
-func applyStrip(lines []string, lineStart, lineEnd int, stripFlags []parser.StripFlag, path string) (newLines []string, newStart, newEnd int, footer string) {
+// applyStrip applies strip flags to the selected line range. It returns the
+// rewritten lines, a parallel slice of original line numbers, and a footer.
+func applyStrip(lines []string, lineStart, lineEnd int, stripFlags []parser.StripFlag, path string) (newLines []string, nums []int, footer string) {
 	if len(stripFlags) == 0 {
-		return lines, lineStart, lineEnd, ""
+		return lines, nil, ""
 	}
-	selectedContent := strings.Join(lines[lineStart-1:lineEnd], "\n")
+	orig := lines[lineStart-1 : lineEnd]
 	lang := protocol.DetectLanguage(path)
-	stripped := parser.StripContent(selectedContent, stripFlags, lang)
+	stripped := parser.StripContent(strings.Join(orig, "\n"), stripFlags, lang)
 	if len(stripped.Stripped) > 0 {
 		names := make([]string, len(stripped.Stripped))
 		for i, f := range stripped.Stripped {
@@ -377,12 +403,64 @@ func applyStrip(lines []string, lineStart, lineEnd int, stripFlags []parser.Stri
 		}
 		footer = "[stripped: " + strings.Join(names, ", ") + "]\n"
 	}
-	newLines = splitLines(stripped.Content)
-	return newLines, 1, len(newLines), footer
+	newLines = splitContentLines(stripped.Content)
+	return newLines, alignLineNumbers(orig, newLines, lineStart), footer
+}
+
+// alignLineNumbers maps each stripped line to its original line number by
+// greedy in-order matching. A rewritten line takes the previous number plus one.
+func alignLineNumbers(orig, stripped []string, firstLine int) []int {
+	nums := make([]int, len(stripped))
+	j := 0
+	prev := firstLine - 1
+	for i, line := range stripped {
+		found := -1
+		for k := j; k < len(orig); k++ {
+			if orig[k] == line {
+				found = k
+				break
+			}
+		}
+		if found >= 0 {
+			prev = firstLine + found
+			j = found + 1
+		} else {
+			prev++
+		}
+		nums[i] = prev
+	}
+	return nums
+}
+
+// parseStripFlags validates the strip request values against validStripFlags.
+func parseStripFlags(raw []string) ([]parser.StripFlag, error) {
+	var flags []parser.StripFlag
+	for _, sf := range raw {
+		flag := parser.StripFlag(sf)
+		if !slices.Contains(validStripFlags, flag) {
+			valid := make([]string, len(validStripFlags))
+			for i, v := range validStripFlags {
+				valid[i] = string(v)
+			}
+			return nil, fmt.Errorf("unknown strip flag %q (valid: %s)", sf, strings.Join(valid, ", "))
+		}
+		flags = append(flags, flag)
+	}
+	return flags, nil
+}
+
+// etagMatches reports whether prev identifies the content with the given full hash.
+func etagMatches(prev, fullHash string) bool {
+	return len(prev) >= minEtagPrefix && strings.HasPrefix(fullHash, prev)
+}
+
+// hasNUL reports whether the start of content holds a NUL byte.
+func hasNUL(content []byte) bool {
+	return bytes.IndexByte(content[:min(len(content), binarySniffBytes)], 0) >= 0
 }
 
 // loadFileForRead performs workspace, stat, size, and read checks for a path.
-func (s *Server) loadFileForRead(path string) ([]byte, error) {
+func (s *Server) loadFileForRead(path string, allowBinary bool) ([]byte, error) {
 	path = s.cfg.ResolvePath(path)
 	if !s.cfg.IsPathAllowed(path) {
 		return nil, fmt.Errorf("path is outside workspace root")
@@ -399,6 +477,13 @@ func (s *Server) loadFileForRead(path string) ([]byte, error) {
 		s.logger.Warn("file stat error", "path", path, "error", err)
 		return nil, fmt.Errorf("error accessing file")
 	}
+	if !info.Mode().IsRegular() {
+		kind := "not a regular file"
+		if info.IsDir() {
+			kind = "is a directory"
+		}
+		return nil, fmt.Errorf("%s: %s", kind, path)
+	}
 	if info.Size() > s.cfg.MaxFileSize {
 		return nil, fmt.Errorf("file too large (%d bytes, max %d)", info.Size(), s.cfg.MaxFileSize)
 	}
@@ -411,26 +496,28 @@ func (s *Server) loadFileForRead(path string) ([]byte, error) {
 		s.logger.Warn("file read error", "path", path, "error", err)
 		return nil, fmt.Errorf("error reading file")
 	}
+	if !allowBinary && hasNUL(content) {
+		return nil, fmt.Errorf("binary file: %s (use force_inline=true to read anyway)", path)
+	}
 	return content, nil
 }
 
 // readOneFile reads a single file applying all formatting options from the request.
-func (s *Server) readOneFile(ctx context.Context, request mcp.CallToolRequest, path string) (string, error) {
-	content, err := s.loadFileForRead(path)
+// The second result is the full content hash, used for batch dedup.
+func (s *Server) readOneFile(ctx context.Context, request mcp.CallToolRequest, path string) (string, string, error) {
+	content, err := s.loadFileForRead(path, request.GetBool("force_inline", false))
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 
 	// Feature 3: short etag — 8 hex chars (32-bit).
 	// Accept previous_etag by prefix match so old 16-char etags keep working.
 	fullHash := fmt.Sprintf("%016x", xxhash.Sum64(content))
-	etag := fullHash[:8]
+	etag := fullHash[:etagLen]
 
-	if prev := request.GetString("previous_etag", ""); prev != "" {
-		// Match: exact 8-char match, old client sent full 16-char etag, or new client sent 8-char prefix of old.
-		if prev == etag || strings.HasPrefix(fullHash, prev) || strings.HasPrefix(prev, etag) {
-			return fmt.Sprintf("[unchanged, etag: %s]\n", etag), nil
-		}
+	// Accept the 8-char etag or the old 16-char form.
+	if prev := request.GetString("previous_etag", ""); etagMatches(prev, fullHash) {
+		return fmt.Sprintf("[unchanged, etag: %s]\n", etag), fullHash, nil
 	}
 
 	// Parse request options
@@ -451,19 +538,25 @@ func (s *Server) readOneFile(ctx context.Context, request mcp.CallToolRequest, p
 	}
 
 	// Feature 2: strip — remove selected content classes before line-numbering.
-	stripRaw := request.GetStringSlice("strip", nil)
-	var stripFlags []parser.StripFlag
-	for _, sf := range stripRaw {
-		stripFlags = append(stripFlags, parser.StripFlag(sf))
+	stripFlags, err := parseStripFlags(request.GetStringSlice("strip", nil))
+	if err != nil {
+		return "", "", err
 	}
 
 	if symbolsOnly && !includeAST {
-		return "", fmt.Errorf("symbols_only requires include_ast=true")
+		return "", "", fmt.Errorf("symbols_only requires include_ast=true")
 	}
 
-	lines := splitLines(string(content))
+	lines := splitContentLines(string(content))
 	lineStart := request.GetInt("line_start", 1)
 	lineEnd := request.GetInt("line_end", len(lines))
+	args := request.GetArguments()
+	if _, ok := args["line_start"]; ok && lineStart < 1 {
+		return "", "", fmt.Errorf("line_start must be >= 1 (got %d)", lineStart)
+	}
+	if _, ok := args["line_end"]; ok && lineEnd < 1 {
+		return "", "", fmt.Errorf("line_end must be >= 1 (got %d)", lineEnd)
+	}
 
 	// Symbol-based line range: find the symbol and use its exact bounds.
 	if symbolName != "" {
@@ -471,28 +564,27 @@ func (s *Server) readOneFile(ctx context.Context, request mcp.CallToolRequest, p
 		candidates := s.resolveSymbolCandidates(ctx, path, content, symbolName, symbolKind)
 		switch len(candidates) {
 		case 0:
-			return "", fmt.Errorf("symbol %q not found in %s%s", symbolName, path, s.nearestSymbolSuggestion(ctx, path, content, symbolName))
+			return "", "", fmt.Errorf("symbol %q not found in %s%s", symbolName, path, s.nearestSymbolSuggestion(ctx, path, content, symbolName))
 		case 1:
 			lineStart = candidates[0].StartLine
 			lineEnd = candidates[0].EndLine
 		default:
 			// Ambiguous: returning the first match risks reading the wrong
 			// symbol. List candidates so the caller can disambiguate.
-			return "", fmt.Errorf("symbol %q is ambiguous in %s (%d matches): %s — disambiguate with symbol_kind, or read a specific one with line_start/line_end",
+			return "", "", fmt.Errorf("symbol %q is ambiguous in %s (%d matches): %s — disambiguate with symbol_kind, or read a specific one with line_start/line_end",
 				symbolName, path, len(candidates), formatSymbolCandidates(candidates))
 		}
 	}
 
-	// Clamp to valid range.
-	if lineStart < 1 {
-		lineStart = 1
+	if len(lines) > 0 {
+		if lineStart > len(lines) {
+			return "", "", fmt.Errorf("line_start %d is beyond end of file (%d lines)", lineStart, len(lines))
+		}
+		if lineStart > lineEnd {
+			return "", "", fmt.Errorf("line_start %d is after line_end %d", lineStart, lineEnd)
+		}
 	}
-	if lineEnd > len(lines) {
-		lineEnd = len(lines)
-	}
-	if lineStart > lineEnd {
-		lineStart = lineEnd
-	}
+	lineEnd = min(lineEnd, len(lines))
 
 	var output strings.Builder
 
@@ -500,12 +592,12 @@ func (s *Server) readOneFile(ctx context.Context, request mcp.CallToolRequest, p
 	if mode == "skeleton" {
 		skText, _, skErr := parser.SkeletonFile(ctx, s.parser, path, content)
 		if skErr != nil {
-			// Fall back to full mode on parse error.
 			s.logger.Warn("skeleton mode failed, falling back to full", "path", path, "error", skErr)
+			fmt.Fprintf(&output, "[notice: skeleton unavailable (%s), showing full content]\n", errors.SanitizeError(skErr))
 		} else {
 			output.WriteString(skText)
 			fmt.Fprintf(&output, "[etag: %s]\n", etag)
-			return output.String(), nil
+			return output.String(), fullHash, nil
 		}
 	}
 
@@ -520,19 +612,22 @@ func (s *Server) readOneFile(ctx context.Context, request mcp.CallToolRequest, p
 
 	if symbolsOnly {
 		fmt.Fprintf(&output, "[etag: %s]\n", etag)
-		return output.String(), nil
+		return output.String(), fullHash, nil
 	}
 
 	// Feature 2: apply strip AFTER line-range selection, BEFORE line numbering.
-	lines, lineStart, lineEnd, strippedFooter := applyStrip(lines, lineStart, lineEnd, stripFlags, path)
+	lines, nums, strippedFooter := applyStrip(lines, lineStart, lineEnd, stripFlags, path)
+	if nums != nil {
+		lineStart, lineEnd = 1, len(lines)
+	}
 
-	writeLines(&output, lines, lineStart, lineEnd, maxLines, lnOpts.noLineNumbers, lnOpts.lineInterval, collapseBlank, lnOpts.compactLineNums)
+	writeLines(&output, lines, nums, lineStart, lineEnd, maxLines, lnOpts.noLineNumbers, lnOpts.lineInterval, collapseBlank, lnOpts.compactLineNums)
 
 	if strippedFooter != "" {
 		output.WriteString(strippedFooter)
 	}
 	fmt.Fprintf(&output, "[etag: %s]\n", etag)
-	return output.String(), nil
+	return output.String(), fullHash, nil
 }
 
 // resolveSymbolCandidates parses the AST and returns every symbol matching the
@@ -592,8 +687,9 @@ func formatSymbolCandidates(candidates []parser.SymbolCandidate) string {
 }
 
 // writeLines writes the selected line range into output, applying all formatting options.
+// nums, when non-nil, gives the displayed number of each line.
 // compactLineNums=true emits "12│" instead of "  12│ " (no padding, no trailing space).
-func writeLines(output *strings.Builder, lines []string, lineStart, lineEnd, maxLines int, noLineNumbers bool, lineInterval int, collapseBlank bool, compactLineNums bool) {
+func writeLines(output *strings.Builder, lines []string, nums []int, lineStart, lineEnd, maxLines int, noLineNumbers bool, lineInterval int, collapseBlank bool, compactLineNums bool) {
 	effectiveEnd := lineEnd
 	truncatedCount := 0
 	if maxLines > 0 && (lineEnd-lineStart+1) > maxLines {
@@ -611,6 +707,9 @@ func writeLines(output *strings.Builder, lines []string, lineStart, lineEnd, max
 		prevBlank = isBlank
 
 		lineNum := i + 1
+		if nums != nil {
+			lineNum = nums[i]
+		}
 		switch {
 		case noLineNumbers:
 			output.WriteString(line + "\n")
@@ -650,9 +749,6 @@ func extractEtag(result string) string {
 	return rest[:close]
 }
 
-// splitLines splits a string into lines.
-// For large files (> 1MB), uses bufio.Scanner which is more memory efficient.
-// For smaller files, uses simple string split which is faster.
 // countLines returns the number of source lines in content. Unlike
 // len(splitLines(...)), it does not over-count newline-terminated files
 // (a trailing "\n" does not introduce a phantom final line) and avoids
@@ -668,24 +764,20 @@ func countLines(content []byte) int {
 	return n
 }
 
+// splitLines splits s on "\n". A trailing newline yields a final empty element.
 func splitLines(s string) []string {
-	const largeSizeThreshold = 1024 * 1024 // 1MB
-
-	if len(s) > largeSizeThreshold {
-		scanner := bufio.NewScanner(strings.NewReader(s))
-		scanner.Buffer(make([]byte, 0, bufio.MaxScanTokenSize), 1024*1024)
-		var lines []string
-		for scanner.Scan() {
-			lines = append(lines, scanner.Text())
-		}
-		if err := scanner.Err(); err != nil {
-			return strings.Split(s, "\n")
-		}
-		if len(s) > 0 && s[len(s)-1] == '\n' {
-			lines = append(lines, "")
-		}
-		return lines
-	}
-
 	return strings.Split(s, "\n")
+}
+
+// splitContentLines splits file content into display lines: no phantom line
+// after a trailing newline, no empty line for empty content, and no "\r".
+func splitContentLines(s string) []string {
+	if s == "" {
+		return nil
+	}
+	lines := splitLines(strings.TrimSuffix(s, "\n"))
+	for i, l := range lines {
+		lines[i] = strings.TrimSuffix(l, "\r")
+	}
+	return lines
 }
