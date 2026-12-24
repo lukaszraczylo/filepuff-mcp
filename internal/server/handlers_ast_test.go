@@ -162,3 +162,50 @@ func TestASTQueryCountCapFooter(t *testing.T) {
 		t.Errorf("no footer expected, got %q", got)
 	}
 }
+
+func TestASTQueryFilterErrorsAreToolErrors(t *testing.T) {
+	srv, dir := newFeaturesServer(t)
+	tests := []struct {
+		args map[string]interface{}
+		name string
+		want string
+	}{
+		{map[string]interface{}{"name_matches": "(["}, "bad regex", "name_matches"},
+		{map[string]interface{}{"in_file": "[a-"}, "bad in_file glob", "in_file"},
+		{map[string]interface{}{"not_in_file": "[a-"}, "bad not_in_file glob", "not_in_file"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			args := map[string]interface{}{"pattern": "func $NAME() $RET", "language": "go", "paths": []interface{}{dir}}
+			for k, v := range tt.args {
+				args[k] = v
+			}
+			text, isErr := runAST(t, srv, args)
+			if !isErr || !strings.Contains(text, tt.want) {
+				t.Errorf("isErr=%v text=%q, want error containing %q", isErr, text, tt.want)
+			}
+			if strings.Contains(text, "files failed") {
+				t.Errorf("query error must not count as failed files: %q", text)
+			}
+		})
+	}
+}
+
+func TestASTQueryInFileFilter(t *testing.T) {
+	srv, dir := newFeaturesServer(t)
+	text, isErr := runAST(t, srv, map[string]interface{}{"pattern": "func $NAME() $RET", "language": "go", "paths": []interface{}{dir}, "in_file": "b.go"})
+	if isErr || !strings.Contains(text, "Delta") || strings.Contains(text, "Alpha") {
+		t.Errorf("in_file=b.go: isErr=%v text=%q", isErr, text)
+	}
+}
+
+func TestASTQueryPatternNoticeOnZeroMatches(t *testing.T) {
+	srv, dir := newFeaturesServer(t)
+	text, isErr := runAST(t, srv, map[string]interface{}{"pattern": "zzz_nonexistent $NAME ((", "language": "go", "paths": []interface{}{dir}})
+	if isErr {
+		t.Fatalf("unexpected error: %q", text)
+	}
+	if !strings.Contains(text, "[notice:") || !strings.Contains(text, "No matches found") {
+		t.Errorf("want notice and no-match line, got %q", text)
+	}
+}

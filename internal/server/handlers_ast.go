@@ -62,6 +62,21 @@ type astWalkResult struct {
 	capped      bool
 }
 
+// astQuery builds the engine query from the request parameters.
+func (p *astQueryParams) astQuery() *query.ASTQuery {
+	return &query.ASTQuery{
+		Pattern:  p.pattern,
+		Language: p.language,
+		Filters: query.QueryFilters{
+			NameMatches: p.nameMatches,
+			NameExact:   p.nameExact,
+			KindIn:      p.kindIn,
+			InFile:      p.inFile,
+			NotInFile:   p.notInFile,
+		},
+	}
+}
+
 // resolveASTQueryParams parses the request and resolves session-pref defaults.
 // When the returned error result is non-nil, the caller should return it directly.
 func (s *Server) resolveASTQueryParams(request mcp.CallToolRequest) (*astQueryParams, *mcp.CallToolResult) {
@@ -231,17 +246,7 @@ func (s *Server) collectASTCandidates(ctx context.Context, p *astQueryParams, ex
 // window plus the total match count. Only the [offset, offset+max) window is
 // kept in memory, and counting stops at astCountCap.
 func (s *Server) runASTQueryWalk(ctx context.Context, p *astQueryParams, exts []string) (*astWalkResult, error) {
-	astQuery := &query.ASTQuery{
-		Pattern:  p.pattern,
-		Language: p.language,
-		Filters: query.QueryFilters{
-			NameMatches: p.nameMatches,
-			NameExact:   p.nameExact,
-			KindIn:      p.kindIn,
-			InFile:      p.inFile,
-			NotInFile:   p.notInFile,
-		},
-	}
+	astQuery := p.astQuery()
 
 	files, warnings, failed, err := s.collectASTCandidates(ctx, p, exts)
 	if err != nil {
@@ -280,8 +285,8 @@ func (s *Server) runASTQueryWalk(ctx context.Context, p *astQueryParams, exts []
 		}
 		matches, matchErr := s.matcher.Match(ctx, astQuery, parsed.Tree, content, f.path)
 		if matchErr != nil {
-			res.failed++
-			continue
+			// Validate ran before the walk, so a Match error is not specific to one file.
+			return nil, fmt.Errorf("matching %s: %w", s.relPath(f.path), matchErr)
 		}
 		for _, m := range matches {
 			if res.total >= p.offset && res.total < windowEnd {
@@ -367,6 +372,11 @@ func (s *Server) handleASTQuery(ctx context.Context, request mcp.CallToolRequest
 	}
 	p.language = string(lang)
 
+	astQuery := p.astQuery()
+	if err := astQuery.Validate(); err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("invalid query: %s", err)), nil
+	}
+
 	res, err := s.runASTQueryWalk(ctx, p, exts)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -382,6 +392,11 @@ func (s *Server) handleASTQuery(ctx context.Context, request mcp.CallToolRequest
 		fmt.Fprintf(&sb, "[warning: %s]\n", w)
 	}
 	if len(res.window) == 0 {
+		// The formatter prints the notice itself when there are matches.
+		if notice := s.matcher.PatternNotice(ctx, astQuery); notice != "" {
+			sb.WriteString(notice)
+			sb.WriteByte('\n')
+		}
 		fmt.Fprintf(&sb, "No matches found. [scanned %d files]\n", res.scanned)
 	} else {
 		sb.WriteString(query.FormatResultsWithCursor(res.window, p.maxResults, p.format, 0, p.verbose, ""))
