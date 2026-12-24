@@ -213,7 +213,7 @@ func (s *Server) registerTools() {
 				mcp.Description("Output mode: 'full' (default, full file), 'skeleton' (signatures + { ... } stubs, bodies elided), 'symbols_only' (symbol list only, alias for symbols_only=true)."),
 			),
 			mcp.WithArray("strip",
-				mcp.Description("Strip content classes before line-numbering. Valid values: imports (remove import blocks), license (remove leading license comment), block_comments (remove /* */ and Python triple-quoted strings). Emits [stripped: ...] footer. Note: line numbers are renumbered from 1 over the stripped content, so they no longer match the file's original line numbers."),
+				mcp.Description("Strip content classes from the output. Valid values: imports (remove module-level import blocks), license (remove a leading copyright or SPDX header), block_comments (remove /* */ comments and Python docstrings). Emits [stripped: ...] footer. Line numbers keep the file's original numbering, so they still match edit_apply selector_line."),
 				mcp.WithStringItems(),
 			),
 			mcp.WithNumber("max_lines",
