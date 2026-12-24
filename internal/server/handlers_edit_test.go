@@ -128,3 +128,94 @@ func TestEditApplyPreservesBackslashSequencesCode(t *testing.T) {
 		t.Fatalf("backslash sequences corrupted in code edit.\nwant substring:\n%q\ngot file:\n%q", newBody, string(got))
 	}
 }
+
+func TestEditApplyAuditBehaviours(t *testing.T) {
+	tests := []struct {
+		name    string
+		file    string
+		content string
+		args    map[string]any
+		wantErr string
+		want    string
+	}{
+		{
+			name: "ambiguous text without selector_index", file: "a.txt", content: "x\nx\n",
+			args:    map[string]any{"operation": "replace", "selector_text": "x", "new_content": "y"},
+			wantErr: "matched 2 places",
+		},
+		{
+			name: "explicit selector_index 0", file: "a.txt", content: "x\nx\n",
+			args: map[string]any{"operation": "replace", "selector_text": "x", "selector_index": 0, "new_content": "y"},
+			want: "y\nx\n",
+		},
+		{
+			name: "create new file", file: "sub/new.txt", content: "",
+			args: map[string]any{"operation": "create", "new_content": "hi\n"},
+			want: "hi\n",
+		},
+		{
+			name: "stale expected_hash", file: "a.txt", content: "x\n",
+			args:    map[string]any{"operation": "replace", "selector_text": "x", "new_content": "y", "expected_hash": "00000000"},
+			wantErr: "file changed on disk",
+		},
+		{
+			name: "git dir denied", file: ".git/config", content: "x\n",
+			args:    map[string]any{"operation": "replace", "selector_text": "x", "new_content": "y"},
+			wantErr: ".git",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			srv := newTestServer(t, dir)
+			path := dir + "/" + tt.file
+			if tt.content != "" {
+				if err := os.MkdirAll(dir+"/"+tt.file[:max(0, strings.LastIndex(tt.file, "/"))], 0o755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(tt.content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tt.args["file"] = path
+			tt.args["response"] = "none"
+			res := callEdit(t, srv, tt.args)
+			if tt.wantErr != "" {
+				if !res.IsError || !strings.Contains(textOf(res), tt.wantErr) {
+					t.Fatalf("want error %q, got %+v", tt.wantErr, res.Content)
+				}
+				return
+			}
+			if res.IsError {
+				t.Fatalf("unexpected error: %+v", res.Content)
+			}
+			got, err := os.ReadFile(path)
+			if err != nil || string(got) != tt.want {
+				t.Fatalf("got %q err %v, want %q", got, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestEditApplyMaxEditSize(t *testing.T) {
+	dir := t.TempDir()
+	srv := newTestServer(t, dir)
+	srv.cfg.MaxEditSize = 4
+	f := writeFile(t, dir, "a.txt", "x\n")
+	res := callEdit(t, srv, map[string]any{
+		"file": f, "operation": "replace", "selector_text": "x", "new_content": "too long",
+	})
+	if !res.IsError || !strings.Contains(textOf(res), "limit") {
+		t.Fatalf("cap not enforced: %+v", res.Content)
+	}
+}
+
+func textOf(res *mcp.CallToolResult) string {
+	var b strings.Builder
+	for _, c := range res.Content {
+		if tc, ok := c.(mcp.TextContent); ok {
+			b.WriteString(tc.Text)
+		}
+	}
+	return b.String()
+}

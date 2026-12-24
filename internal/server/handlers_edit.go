@@ -29,11 +29,11 @@ func (s *Server) handleEdit(ctx context.Context, request mcp.CallToolRequest) (*
 	}
 
 	switch edit.EditOperation(operation) {
-	case edit.EditReplace, edit.EditInsertBefore, edit.EditInsertAfter, edit.EditDelete:
+	case edit.EditReplace, edit.EditInsertBefore, edit.EditInsertAfter, edit.EditDelete, edit.EditCreate:
 		// valid
 	default:
 		return mcp.NewToolResultError(fmt.Sprintf(
-			"invalid operation %q: must be one of: replace, insert_before, insert_after, delete", operation,
+			"invalid operation %q: must be one of: replace, insert_before, insert_after, delete, create", operation,
 		)), nil
 	}
 
@@ -51,15 +51,21 @@ func (s *Server) handleEdit(ctx context.Context, request mcp.CallToolRequest) (*
 
 	selectorName := request.GetString("selector_name", "")
 
+	_, indexSet := request.GetArguments()["selector_index"]
+
 	astEdit := &edit.ASTEdit{
-		File:       file,
-		Operation:  edit.EditOperation(operation),
-		NewContent: newContent,
+		File:         file,
+		Operation:    edit.EditOperation(operation),
+		NewContent:   newContent,
+		ExpectedHash: request.GetString("expected_hash", ""),
+		MaxFileSize:  s.cfg.MaxFileSize,
+		MaxEditSize:  s.cfg.MaxEditSize,
 		Selector: edit.ASTSelector{
 			Kind:        request.GetString("selector_kind", ""),
 			Name:        selectorName,
 			AtLine:      request.GetInt("selector_line", 0),
 			Index:       request.GetInt("selector_index", 0),
+			IndexSet:    indexSet,
 			LineEnd:     request.GetInt("selector_line_end", 0),
 			Text:        request.GetString("selector_text", ""),
 			TextPattern: request.GetString("selector_pattern", ""),

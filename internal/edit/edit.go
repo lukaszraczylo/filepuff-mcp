@@ -4,9 +4,12 @@ package edit
 import (
 	"bytes"
 	"context"
+	stderrors "errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -26,14 +29,25 @@ const (
 	EditInsertBefore EditOperation = "insert_before"
 	EditInsertAfter  EditOperation = "insert_after"
 	EditDelete       EditOperation = "delete"
+	// EditCreate writes a new file; it fails when the path already exists.
+	EditCreate EditOperation = "create"
 )
+
+// maxAmbiguityLines caps the match lines listed in an ambiguity error.
+const maxAmbiguityLines = 10
 
 // ASTEdit represents an AST-aware edit request.
 type ASTEdit struct {
 	File       string        `json:"file"`
 	Operation  EditOperation `json:"operation"`
 	NewContent string        `json:"new_content,omitempty"`
-	Selector   ASTSelector   `json:"selector"`
+	// ExpectedHash is the etag from file_read; the edit aborts when the file differs.
+	ExpectedHash string      `json:"expected_hash,omitempty"`
+	Selector     ASTSelector `json:"selector"`
+	// MaxFileSize caps the size of the file being edited; 0 disables the cap.
+	MaxFileSize int64 `json:"-"`
+	// MaxEditSize caps len(NewContent); 0 disables the cap.
+	MaxEditSize int64 `json:"-"`
 }
 
 // ASTSelector specifies how to find the target node.
@@ -46,7 +60,12 @@ type ASTSelector struct {
 	AtLine      int    `json:"at_line,omitempty"`
 	Index       int    `json:"index,omitempty"`
 	LineEnd     int    `json:"line_end,omitempty"`
+	// IndexSet marks Index as chosen by the caller (also true when Index != 0).
+	// Without it, several matches are an ambiguity error.
+	IndexSet bool `json:"index_set,omitempty"`
 }
+
+func (s ASTSelector) indexChosen() bool { return s.IndexSet || s.Index != 0 }
 
 // EditResult contains the result of an edit operation.
 type EditResult struct {
@@ -60,13 +79,14 @@ type EditResult struct {
 
 // Engine performs AST-aware edits.
 type Engine struct {
-	registry  *parser.Registry
-	dmp       *diffmatchpatch.DiffMatchPatch
-	fileLocks sync.Map // map[string]*sync.Mutex for per-file locking
+	registry *parser.Registry
+	dmp      *diffmatchpatch.DiffMatchPatch
+	locks    map[string]*fileLock
 	// pathAllowed re-checks that a target path is admissible (within the
 	// workspace root) immediately before a write. Injected to avoid coupling
 	// edit to config; nil disables the check (used in unit tests).
 	pathAllowed func(string) bool
+	locksMu     sync.Mutex
 }
 
 // NewEngine creates a new edit engine with no write-time path validation.
@@ -82,35 +102,13 @@ func NewEngineWithValidator(registry *parser.Registry, pathAllowed func(string) 
 	return &Engine{
 		registry:    registry,
 		dmp:         diffmatchpatch.New(),
-		fileLocks:   sync.Map{},
+		locks:       make(map[string]*fileLock),
 		pathAllowed: pathAllowed,
 	}
 }
 
-// writeValidatedFile writes content to path, preserving the file's existing
-// permission bits, after re-checking that path is still admissible. The re-check
-// resolves symlinks at write time, so a symlink swapped in after the caller's
-// original validation cannot redirect the write outside the workspace root.
-func (e *Engine) writeValidatedFile(path string, content []byte) error {
-	if e.pathAllowed != nil && !e.pathAllowed(path) {
-		return errors.New(errors.ErrPathNotAllowed, "path is outside the workspace root").
-			WithContext("path", path)
-	}
-	perm := os.FileMode(0o600) // default fallback when the file can't be stat'd
-	if info, err := os.Stat(path); err == nil {
-		perm = info.Mode().Perm()
-	}
-	return os.WriteFile(path, content, perm)
-}
-
-// lockFile acquires a lock for the specified file and returns an unlock function.
-// This prevents concurrent edits to the same file which could cause corruption.
-func (e *Engine) lockFile(filePath string) func() {
-	// Get or create mutex for this file
-	actual, _ := e.fileLocks.LoadOrStore(filePath, &sync.Mutex{})
-	mu := actual.(*sync.Mutex)
-	mu.Lock()
-	return mu.Unlock
+func failResult(err error) *EditResult {
+	return &EditResult{Success: false, Error: err.Error()}
 }
 
 // Preview generates a preview of an edit without applying it.
@@ -119,22 +117,146 @@ func (e *Engine) Preview(ctx context.Context, edit *ASTEdit) (*EditResult, error
 }
 
 // Apply performs an edit and writes the result to disk.
-// Uses file locking to prevent concurrent edits to the same file.
+// The lock key is the symlink-resolved absolute path, so aliases share one lock.
 func (e *Engine) Apply(ctx context.Context, edit *ASTEdit) (*EditResult, error) {
-	unlock := e.lockFile(edit.File)
-	defer unlock()
+	target, err := resolveTarget(edit.File)
+	if err != nil {
+		return failResult(errors.NewFileNotReadableError(edit.File, err)), nil
+	}
+	if target != "" {
+		defer e.lockFile(target)()
+	}
 	return e.performEdit(ctx, edit, true)
 }
 
 // performEdit executes an edit operation.
 func (e *Engine) performEdit(ctx context.Context, edit *ASTEdit, apply bool) (*EditResult, error) {
-	// Determine if we should use text mode
 	useTextMode := e.shouldUseTextMode(edit)
+	if err := e.validateEdit(edit, useTextMode); err != nil {
+		return failResult(err), nil
+	}
+	target, err := resolveTarget(edit.File)
+	if err != nil {
+		return failResult(errors.NewFileNotReadableError(edit.File, err)), nil
+	}
+	if isProtectedPath(edit.File) || isProtectedPath(target) {
+		return failResult(errors.New(errors.ErrPathNotAllowed, "writes to .git and .mcp-filepuff.json are not allowed")), nil
+	}
+	if edit.Operation == EditCreate {
+		return e.performCreate(ctx, edit, target, apply)
+	}
+
+	content, info, err := readForEdit(edit.File, target, edit.MaxFileSize)
+	if err != nil {
+		return failResult(err), nil
+	}
+	if err := checkExpectedHash(edit.ExpectedHash, content); err != nil {
+		return failResult(err), nil
+	}
+
+	hasLang := protocol.DetectLanguage(edit.File) != protocol.LangUnknown
+	var origErrs int
+	validate := false
+	var newContent []byte
 
 	if useTextMode {
-		return e.performTextEdit(ctx, edit, apply)
+		if hasLang {
+			if pr, perr := e.registry.Parse(ctx, edit.File, content); perr == nil {
+				origErrs, validate = len(pr.Errors), true
+			}
+		}
+		start, end, err := e.resolveTextSelector(edit.Selector, content)
+		if err != nil {
+			return failResult(err), nil
+		}
+		newContent, err = e.applyTextEditOperation(edit.Operation, content, start, end, edit.NewContent)
+		if err != nil {
+			return failResult(err), nil
+		}
+	} else {
+		pr, err := e.registry.Parse(ctx, edit.File, content)
+		if err != nil {
+			return failResult(err), nil
+		}
+		origErrs, validate = len(pr.Errors), true
+		node, err := e.resolveSelector(edit.Selector, pr.Tree, content)
+		if err != nil {
+			return failResult(err), nil
+		}
+		newContent, err = e.applyEdit(edit, node, content)
+		if err != nil {
+			return failResult(err), nil
+		}
 	}
-	return e.performASTEdit(ctx, edit, apply)
+
+	if bytes.Equal(content, newContent) {
+		return &EditResult{Success: true, Applied: false}, nil
+	}
+
+	if validate {
+		if err := e.validateSyntax(ctx, edit.File, newContent, origErrs); err != nil {
+			return failResult(err), nil
+		}
+	}
+
+	result := &EditResult{Success: true, Diff: e.generateDiff(string(content), string(newContent), edit.File)}
+	if apply {
+		if err := e.writeAtomic(edit.File, target, newContent, info); err != nil {
+			return failResult(writeFailure(edit.File, err)), nil
+		}
+		result.Applied = true
+	}
+	return result, nil
+}
+
+// writeFailure keeps structured errors as they are and wraps raw I/O errors.
+func writeFailure(file string, err error) error {
+	var se *errors.StructuredError
+	if stderrors.As(err, &se) {
+		return se
+	}
+	return errors.NewFileNotWritableError(file, err)
+}
+
+// validateSyntax rejects content that has more syntax errors than the original.
+func (e *Engine) validateSyntax(ctx context.Context, file string, content []byte, allowed int) error {
+	pr, err := e.registry.Parse(ctx, file, content)
+	if err != nil {
+		return errors.NewEditValidationError(file, err)
+	}
+	if len(pr.Errors) > allowed {
+		first := pr.Errors[0]
+		return errors.NewEditValidationError(file, fmt.Errorf(
+			"edit introduces syntax errors (%d, file had %d); first at line %d:%d: %s",
+			len(pr.Errors), allowed, first.Location.Line, first.Location.Column, first.Message))
+	}
+	return nil
+}
+
+// performCreate writes a new file. It fails when the path already exists.
+func (e *Engine) performCreate(ctx context.Context, edit *ASTEdit, target string, apply bool) (*EditResult, error) {
+	if _, err := os.Lstat(target); err == nil {
+		return failResult(errors.NewInvalidEditError("create: file already exists (use replace or delete to change it)")), nil
+	} else if !stderrors.Is(err, fs.ErrNotExist) {
+		return failResult(errors.NewFileNotReadableError(edit.File, err)), nil
+	}
+	content := []byte(edit.NewContent)
+	if looksBinary(content) {
+		return failResult(errors.NewInvalidEditError("new_content contains NUL bytes")), nil
+	}
+	if protocol.DetectLanguage(edit.File) != protocol.LangUnknown {
+		if err := e.validateSyntax(ctx, edit.File, content, 0); err != nil {
+			return failResult(err), nil
+		}
+	}
+	result := &EditResult{Success: true, Diff: e.generateDiff("", edit.NewContent, edit.File)}
+	if apply {
+		if err := e.createNew(edit.File, target, content); err != nil {
+			return failResult(writeFailure(edit.File, err)), nil
+		}
+		result.Applied = true
+	}
+	return result, nil
 }
 
 // shouldUseTextMode determines if text-based editing should be used.
@@ -155,120 +277,46 @@ func (e *Engine) shouldUseTextMode(edit *ASTEdit) bool {
 	return lang == protocol.LangUnknown
 }
 
-// performASTEdit executes an AST-aware edit operation.
-func (e *Engine) performASTEdit(ctx context.Context, edit *ASTEdit, apply bool) (*EditResult, error) {
-	// Validate operation
-	if err := e.validateASTEdit(edit); err != nil {
-		return &EditResult{Success: false, Error: err.Error()}, nil
+// validateEdit checks the request shape for the mode that will run.
+func (e *Engine) validateEdit(edit *ASTEdit, textMode bool) error {
+	if err := e.validateBaseEdit(edit); err != nil {
+		return err
 	}
-
-	// Read file
-	content, err := os.ReadFile(edit.File)
-	if err != nil {
-		structuredErr := errors.NewFileNotReadableError(edit.File, err)
-		return &EditResult{Success: false, Error: structuredErr.Error()}, nil
+	if edit.MaxEditSize > 0 && int64(len(edit.NewContent)) > edit.MaxEditSize {
+		return errors.NewInvalidEditError(fmt.Sprintf(
+			"new_content is %d bytes, above the %d byte limit", len(edit.NewContent), edit.MaxEditSize))
 	}
-
-	// Parse file
-	parseResult, err := e.registry.Parse(ctx, edit.File, content)
-	if err != nil {
-		return &EditResult{Success: false, Error: err.Error()}, nil
+	if edit.Operation == EditCreate {
+		return nil
 	}
-
-	// Find target node
-	node, err := e.resolveSelector(edit.Selector, parseResult.Tree, content)
-	if err != nil {
-		return &EditResult{Success: false, Error: err.Error()}, nil
+	if err := validateSelectorCombination(edit.Selector); err != nil {
+		return err
 	}
-
-	// Apply edit
-	newContent, err := e.applyEdit(edit, node, content)
-	if err != nil {
-		return &EditResult{Success: false, Error: err.Error()}, nil
+	if textMode {
+		return e.validateTextEdit(edit)
 	}
-
-	// Validate new content (re-parse)
-	_, err = e.registry.Parse(ctx, edit.File, newContent)
-	if err != nil {
-		structuredErr := errors.NewEditValidationError(edit.File, err)
-		return &EditResult{
-			Success: false,
-			Error:   structuredErr.Error(),
-		}, nil
-	}
-
-	// Generate diff
-	diff := e.generateDiff(string(content), string(newContent), edit.File)
-
-	result := &EditResult{
-		Success: true,
-		Diff:    diff,
-		Applied: false,
-	}
-
-	// Apply changes if requested
-	if apply {
-		if err := e.writeValidatedFile(edit.File, newContent); err != nil {
-			structuredErr := errors.NewFileNotWritableError(edit.File, err)
-			return &EditResult{
-				Success: false,
-				Error:   structuredErr.Error(),
-			}, nil
-		}
-		result.Applied = true
-	}
-
-	return result, nil
+	return e.validateASTEdit(edit)
 }
 
-// performTextEdit executes a text-based edit operation for non-AST files.
-func (e *Engine) performTextEdit(_ context.Context, edit *ASTEdit, apply bool) (*EditResult, error) {
-	// Validate operation
-	if err := e.validateTextEdit(edit); err != nil {
-		return &EditResult{Success: false, Error: err.Error()}, nil
+// validateSelectorCombination rejects selectors whose parts would be silently ignored.
+func validateSelectorCombination(sel ASTSelector) error {
+	hasAST := sel.Kind != "" || sel.Name != "" || sel.Pattern != ""
+	hasText := sel.Text != "" || sel.TextPattern != ""
+	switch {
+	case sel.Text != "" && sel.TextPattern != "":
+		return errors.NewInvalidEditError("selector_text and selector_pattern are mutually exclusive")
+	case hasText && sel.AtLine > 0:
+		return errors.NewInvalidEditError("selector_text and selector_pattern cannot be combined with selector_line")
+	case hasText && hasAST:
+		return errors.NewInvalidEditError("selector_text and selector_pattern cannot be combined with selector_kind or selector_name")
+	case sel.LineEnd > 0 && sel.AtLine == 0:
+		return errors.NewInvalidEditError("selector_line_end requires selector_line")
+	case sel.LineEnd > 0 && hasAST:
+		return errors.NewInvalidEditError("selector_line_end cannot be combined with selector_kind or selector_name")
+	case sel.Index < 0:
+		return errors.NewInvalidEditError(fmt.Sprintf("selector_index must be >= 0, got %d", sel.Index))
 	}
-
-	// Read file
-	content, err := os.ReadFile(edit.File)
-	if err != nil {
-		structuredErr := errors.NewFileNotReadableError(edit.File, err)
-		return &EditResult{Success: false, Error: structuredErr.Error()}, nil
-	}
-
-	// Find the text selection (byte range)
-	start, end, err := e.resolveTextSelector(edit.Selector, content)
-	if err != nil {
-		return &EditResult{Success: false, Error: err.Error()}, nil
-	}
-
-	// Apply edit
-	newContent, err := e.applyTextEditOperation(edit.Operation, content, start, end, edit.NewContent)
-	if err != nil {
-		return &EditResult{Success: false, Error: err.Error()}, nil
-	}
-
-	// Generate diff
-	diff := e.generateDiff(string(content), string(newContent), edit.File)
-
-	result := &EditResult{
-		Success: true,
-		Diff:    diff,
-		Applied: false,
-	}
-
-	// Apply changes if requested
-	if apply {
-		if err := e.writeValidatedFile(edit.File, newContent); err != nil {
-			structuredErr := errors.NewFileNotWritableError(edit.File, err)
-			return &EditResult{
-				Success: false,
-				Error:   structuredErr.Error(),
-			}, nil
-		}
-		result.Applied = true
-	}
-
-	return result, nil
+	return nil
 }
 
 // validateBaseEdit checks common edit request fields.
@@ -291,7 +339,7 @@ func (e *Engine) validateBaseEdit(edit *ASTEdit) error {
 			}
 			return errors.NewInvalidEditError(msg)
 		}
-	case EditDelete:
+	case EditDelete, EditCreate:
 		// new_content not required
 	default:
 		return errors.NewInvalidEditError(fmt.Sprintf("unknown operation: %s", edit.Operation))
@@ -305,8 +353,6 @@ func (e *Engine) validateASTEdit(edit *ASTEdit) error {
 	if err := e.validateBaseEdit(edit); err != nil {
 		return err
 	}
-
-	// Validate AST selector
 	if edit.Selector.Kind == "" && edit.Selector.Name == "" && edit.Selector.Pattern == "" && edit.Selector.AtLine == 0 {
 		return errors.NewInvalidEditError("AST selector must specify at least one of: kind, name, pattern, or at_line")
 	}
@@ -319,7 +365,6 @@ func (e *Engine) validateTextEdit(edit *ASTEdit) error {
 	if err := e.validateBaseEdit(edit); err != nil {
 		return err
 	}
-
 	// Validate text selector - need at least one text selection method
 	hasTextSelector := edit.Selector.Text != "" ||
 		edit.Selector.TextPattern != "" ||
@@ -368,6 +413,14 @@ func (e *Engine) resolveSelector(sel ASTSelector, tree *sitter.Tree, content []b
 	// This prevents matching large parent nodes like source_file when we want a specific declaration.
 	if sel.AtLine > 0 && sel.Kind == "" {
 		matches = sortBySpecificity(matches)
+	}
+
+	if !sel.indexChosen() && sel.AtLine == 0 && len(matches) > 1 {
+		lines := make([]int, len(matches))
+		for i, m := range matches {
+			lines[i] = int(m.StartPoint().Row) + 1
+		}
+		return nil, ambiguityError(lines)
 	}
 
 	// Use index to select specific match
@@ -457,25 +510,10 @@ func (e *Engine) matchesSelector(sel ASTSelector, n *sitter.Node, content []byte
 		return false
 	}
 
-	// Check name (look for identifier in the node)
+	// Only nodes with a "name" field match; this avoids hits on unrelated identifiers.
 	if sel.Name != "" {
 		nameNode := n.ChildByFieldName("name")
-		if nameNode == nil {
-			// Also try to find an identifier child
-			found := false
-			for i := 0; i < int(n.NamedChildCount()); i++ {
-				child := n.NamedChild(i)
-				if child != nil && child.Type() == "identifier" {
-					if parser.GetNodeText(child, content) == sel.Name {
-						found = true
-						break
-					}
-				}
-			}
-			if !found {
-				return false
-			}
-		} else if parser.GetNodeText(nameNode, content) != sel.Name {
+		if nameNode == nil || parser.GetNodeText(nameNode, content) != sel.Name {
 			return false
 		}
 	}
@@ -505,7 +543,47 @@ func (e *Engine) matchesSelector(sel ASTSelector, n *sitter.Node, content []byte
 func (e *Engine) applyEdit(edit *ASTEdit, node *sitter.Node, content []byte) ([]byte, error) {
 	eol := detectLineEnding(content)
 	newContent := normalizeLineEndings(edit.NewContent, eol)
-	return spliceContent(edit.Operation, content, int(node.StartByte()), int(node.EndByte()), newContent, eol)
+	start, end := int(node.StartByte()), int(node.EndByte())
+	switch edit.Operation {
+	case EditDelete:
+		start, end = wholeLineRange(content, start, end)
+	case EditInsertBefore:
+		if ls, ok := indentOnlyLineStart(content, start); ok {
+			start = ls
+		}
+	}
+	return spliceContent(edit.Operation, content, start, end, newContent, eol)
+}
+
+// indentOnlyLineStart returns the start of the line holding pos when only spaces or tabs precede pos.
+func indentOnlyLineStart(content []byte, pos int) (int, bool) {
+	ls := pos
+	for ls > 0 && (content[ls-1] == ' ' || content[ls-1] == '\t') {
+		ls--
+	}
+	if ls == 0 || content[ls-1] == '\n' {
+		return ls, true
+	}
+	return pos, false
+}
+
+// wholeLineRange widens [start, end) to full lines when nothing but blanks shares them.
+func wholeLineRange(content []byte, start, end int) (int, int) {
+	ls, ok := indentOnlyLineStart(content, start)
+	if !ok {
+		return start, end
+	}
+	le := end
+	for le < len(content) && (content[le] == ' ' || content[le] == '\t' || content[le] == '\r') {
+		le++
+	}
+	switch {
+	case le == len(content):
+		return ls, le
+	case content[le] == '\n':
+		return ls, le + 1
+	}
+	return start, end
 }
 
 // detectLineEnding reports the file's dominant line-ending convention: "\r\n" when any
@@ -753,16 +831,111 @@ func writeDiffBody(buf *bytes.Buffer, lines []diffLine, start, end int, origNoEO
 
 // resolveTextSelector finds the byte range for a text-based selection.
 func (e *Engine) resolveTextSelector(sel ASTSelector, content []byte) (start, end int, err error) {
+	eol := detectLineEnding(content)
 	switch {
 	case sel.Text != "":
-		return e.findExactText(content, sel.Text, sel.Index)
+		return selectMatch(exactMatches(content, normalizeLineEndings(sel.Text, eol)), sel.Index, sel.indexChosen(), content, "text", sel.Text)
 	case sel.TextPattern != "":
-		return e.findRegexPattern(content, sel.TextPattern, sel.Index)
+		matches, err := regexMatches(content, sel.TextPattern, eol)
+		if err != nil {
+			return 0, 0, err
+		}
+		return selectMatch(matches, sel.Index, sel.indexChosen(), content, "pattern", sel.TextPattern)
 	case sel.AtLine > 0:
 		return e.findLineRange(content, sel.AtLine, sel.LineEnd)
-	default:
-		return 0, 0, errors.NewInvalidEditError("text selector requires text, text_pattern, or at_line")
 	}
+	return 0, 0, errors.NewInvalidEditError("text selector requires text, text_pattern, or at_line")
+}
+
+type byteSpan [2]int
+
+// exactMatches returns the non-overlapping occurrences of text in content.
+func exactMatches(content []byte, text string) []byteSpan {
+	textBytes := []byte(text)
+	var matches []byteSpan
+	offset := 0
+	for {
+		idx := bytes.Index(content[offset:], textBytes)
+		if idx == -1 {
+			return matches
+		}
+		matches = append(matches, byteSpan{offset + idx, offset + idx + len(textBytes)})
+		offset += idx + len(textBytes)
+	}
+}
+
+// regexMatches returns the matches of pattern. On CRLF files a newline in the pattern also matches CRLF.
+func regexMatches(content []byte, pattern, eol string) ([]byteSpan, error) {
+	if eol == "\r\n" {
+		pattern = crlfPattern(pattern)
+	}
+	re, err := util.CompileRegex(pattern)
+	if err != nil {
+		return nil, errors.Wrap(errors.ErrInvalidEdit, "invalid regex pattern", err)
+	}
+	all := re.FindAllIndex(content, -1)
+	matches := make([]byteSpan, len(all))
+	for i, m := range all {
+		matches[i] = byteSpan{m[0], m[1]}
+	}
+	return matches, nil
+}
+
+// crlfPattern rewrites unescaped \n and literal newlines in a regex to \r?\n.
+func crlfPattern(p string) string {
+	var b strings.Builder
+	for i := 0; i < len(p); i++ {
+		switch {
+		case p[i] == '\\' && i+1 < len(p):
+			if p[i+1] == 'n' {
+				b.WriteString(`\r?\n`)
+			} else {
+				b.WriteByte(p[i])
+				b.WriteByte(p[i+1])
+			}
+			i++
+		case p[i] == '\n':
+			b.WriteString(`\r?\n`)
+		default:
+			b.WriteByte(p[i])
+		}
+	}
+	return b.String()
+}
+
+// selectMatch picks one match. Several matches without a caller-chosen index are ambiguous.
+func selectMatch(matches []byteSpan, index int, indexSet bool, content []byte, what, needle string) (int, int, error) {
+	if len(matches) == 0 {
+		return 0, 0, errors.NewInvalidSelectionError(fmt.Sprintf("%s not found: %q", what, truncateString(needle, 50)))
+	}
+	if index < 0 || index >= len(matches) {
+		return 0, 0, errors.NewInvalidSelectionError(fmt.Sprintf("selector_index %d out of range (found %d matches)", index, len(matches)))
+	}
+	if !indexSet && len(matches) > 1 {
+		lines := make([]int, len(matches))
+		for i, m := range matches {
+			lines[i] = bytes.Count(content[:m[0]], []byte("\n")) + 1
+		}
+		return 0, 0, ambiguityError(lines)
+	}
+	return matches[index][0], matches[index][1], nil
+}
+
+// ambiguityError reports several matches and where they start.
+func ambiguityError(lines []int) error {
+	shown := lines
+	suffix := ""
+	if len(shown) > maxAmbiguityLines {
+		shown = shown[:maxAmbiguityLines]
+		suffix = ", ..."
+	}
+	parts := make([]string, len(shown))
+	for i, l := range shown {
+		parts[i] = strconv.Itoa(l)
+	}
+	return errors.NewInvalidSelectionError(fmt.Sprintf(
+		"selector matched %d places (lines %s%s); set selector_index (0-based) to choose one or narrow the selector",
+		len(lines), strings.Join(parts, ", "), suffix))
 }
 
 // findExactText finds an exact text match in content.
@@ -770,52 +943,16 @@ func (e *Engine) findExactText(content []byte, text string, index int) (start, e
 	if text == "" {
 		return 0, 0, errors.NewInvalidEditError("text selector cannot be empty")
 	}
-
-	textBytes := []byte(text)
-	type match struct{ start, end int }
-	var matches []match
-
-	offset := 0
-	for {
-		idx := bytes.Index(content[offset:], textBytes)
-		if idx == -1 {
-			break
-		}
-		matches = append(matches, match{
-			start: offset + idx,
-			end:   offset + idx + len(textBytes),
-		})
-		offset += idx + 1
-	}
-
-	if len(matches) == 0 {
-		return 0, 0, errors.NewInvalidSelectionError(fmt.Sprintf("text not found: %q", truncateString(text, 50)))
-	}
-
-	if index >= len(matches) {
-		return 0, 0, errors.NewInvalidSelectionError(fmt.Sprintf("selector_index %d out of range (found %d matches)", index, len(matches)))
-	}
-
-	return matches[index].start, matches[index].end, nil
+	return selectMatch(exactMatches(content, text), index, true, content, "text", text)
 }
 
 // findRegexPattern finds a regex pattern match in content.
 func (e *Engine) findRegexPattern(content []byte, pattern string, index int) (start, end int, err error) {
-	re, err := util.CompileRegex(pattern)
+	matches, err := regexMatches(content, pattern, detectLineEnding(content))
 	if err != nil {
-		return 0, 0, errors.Wrap(errors.ErrInvalidEdit, "invalid regex pattern", err)
+		return 0, 0, err
 	}
-
-	matches := re.FindAllIndex(content, -1)
-	if len(matches) == 0 {
-		return 0, 0, errors.NewInvalidSelectionError(fmt.Sprintf("pattern not found: %q", truncateString(pattern, 50)))
-	}
-
-	if index >= len(matches) {
-		return 0, 0, errors.NewInvalidSelectionError(fmt.Sprintf("selector_index %d out of range (found %d matches)", index, len(matches)))
-	}
-
-	return matches[index][0], matches[index][1], nil
+	return selectMatch(matches, index, true, content, "pattern", pattern)
 }
 
 // findLineRange finds the byte range for a line range selection.
@@ -859,8 +996,8 @@ func (e *Engine) findLineRange(content []byte, lineStart, lineEnd int) (start, e
 	end = start
 	for i := startIdx; i <= endIdx; i++ {
 		end += len(lines[i])
-		if i < totalLines-1 {
-			end += 1 // newline
+		if end < len(content) {
+			end++ // newline; also on the last line so delete leaves no blank line
 		}
 	}
 

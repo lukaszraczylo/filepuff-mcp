@@ -145,9 +145,19 @@ func Goodbye() {
 		wantErr bool
 	}{
 		{
-			name:    "by kind",
-			sel:     ASTSelector{Kind: "function_declaration"},
+			name:    "by kind with explicit index",
+			sel:     ASTSelector{Kind: "function_declaration", IndexSet: true},
 			wantErr: false,
+		},
+		{
+			name:    "by kind is ambiguous without index",
+			sel:     ASTSelector{Kind: "function_declaration"},
+			wantErr: true,
+		},
+		{
+			name:    "negative index",
+			sel:     ASTSelector{Kind: "function_declaration", Index: -1},
+			wantErr: true,
 		},
 		{
 			name:    "by name",
@@ -789,7 +799,7 @@ more code
 	edit := &ASTEdit{
 		File:       tmpFile,
 		Operation:  EditReplace,
-		Selector:   ASTSelector{Text: "TODO"},
+		Selector:   ASTSelector{Text: "TODO", IndexSet: true},
 		NewContent: "DONE",
 	}
 
@@ -798,9 +808,8 @@ more code
 		t.Fatalf("apply failed: %v", err)
 	}
 
-	// Index 0 (default) should select the first match
 	if !result.Success {
-		t.Fatalf("expected success for multiple matches with default index 0: %s", result.Error)
+		t.Fatalf("expected success for multiple matches with explicit index 0: %s", result.Error)
 	}
 
 	// Verify only first TODO was replaced
@@ -1190,6 +1199,8 @@ func main() {
 		File:      tmpFile,
 		Operation: EditReplace,
 		Selector: ASTSelector{
+			Kind:   "field_declaration",
+			Name:   "Field",
 			AtLine: 5, // Line with "Field string"
 		},
 		NewContent: `Name string`,
@@ -1820,14 +1831,14 @@ func TestRegressionLineMergeDelete(t *testing.T) {
 }
 
 // TestFindExactTextIndexAndOverlap pins selector_index resolution for literal
-// text matches, including overlapping matches and the out-of-range guard — the
+// text matches, including non-overlapping counting and the out-of-range guard — the
 // range these return is the span that gets mutated, so wrong indices = wrong-
 // location writes.
 func TestFindExactTextIndexAndOverlap(t *testing.T) {
 	e := NewEngine(parser.NewRegistry())
-	content := []byte("aaaa") // "aa" matches at 0,1,2 (overlapping)
+	content := []byte("aaaa") // "aa" matches at 0 and 2 (non-overlapping)
 
-	for i, want := range []struct{ start, end int }{{0, 2}, {1, 3}, {2, 4}} {
+	for i, want := range []struct{ start, end int }{{0, 2}, {2, 4}} {
 		start, end, err := e.findExactText(content, "aa", i)
 		if err != nil {
 			t.Fatalf("index %d: unexpected error: %v", i, err)
@@ -1837,8 +1848,8 @@ func TestFindExactTextIndexAndOverlap(t *testing.T) {
 		}
 	}
 
-	if _, _, err := e.findExactText(content, "aa", 3); err == nil {
-		t.Error("index 3 (only 3 matches) must be out-of-range error")
+	if _, _, err := e.findExactText(content, "aa", 2); err == nil {
+		t.Error("index 2 (only 2 matches) must be out-of-range error")
 	}
 	if _, _, err := e.findExactText(content, "zz", 0); err == nil {
 		t.Error("missing text must error")
