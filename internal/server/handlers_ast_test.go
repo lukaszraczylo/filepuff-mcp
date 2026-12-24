@@ -1,0 +1,164 @@
+package server
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/mark3labs/mcp-go/mcp"
+)
+
+func runAST(t *testing.T, srv *Server, args map[string]interface{}) (string, bool) {
+	t.Helper()
+	req := mcp.CallToolRequest{}
+	req.Params.Arguments = args
+	res, err := srv.handleASTQuery(context.Background(), req)
+	if err != nil {
+		t.Fatalf("handleASTQuery: %v", err)
+	}
+	return res.Content[0].(mcp.TextContent).Text, res.IsError
+}
+
+func writeASTFile(t *testing.T, path, content string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestASTQueryValidation(t *testing.T) {
+	srv, dir := newFeaturesServer(t)
+	base := func() map[string]interface{} {
+		return map[string]interface{}{"pattern": "func $NAME() $RET", "language": "go", "paths": []interface{}{dir}}
+	}
+	tests := []struct {
+		mutate  func(m map[string]interface{})
+		name    string
+		want    string
+		wantErr bool
+	}{
+		{func(m map[string]interface{}) { m["pattern"] = "" }, "empty pattern", "pattern", true},
+		{func(m map[string]interface{}) { m["language"] = "klingon" }, "bad language", "unsupported language", true},
+		{func(m map[string]interface{}) { m["max_results"] = float64(0) }, "zero max", "max_results", true},
+		{func(m map[string]interface{}) { m["max_results"] = float64(-3) }, "negative max", "max_results", true},
+		{func(m map[string]interface{}) { m["max_results"] = float64(1000000) }, "huge max capped", "a.go", false},
+		{func(m map[string]interface{}) { m["paths"] = []interface{}{filepath.Join(dir, "nope")} }, "missing path", "not found", true},
+		{func(m map[string]interface{}) { m["paths"] = []interface{}{"/etc"} }, "outside path", "outside workspace", true},
+		{func(m map[string]interface{}) { m["paths"] = []interface{}{dir, filepath.Join(dir, "nope")} }, "partial path", "[warning: path not found", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := base()
+			tt.mutate(m)
+			text, isErr := runAST(t, srv, m)
+			if isErr != tt.wantErr || !strings.Contains(text, tt.want) {
+				t.Errorf("isErr=%v want %v, text=%q want substring %q", isErr, tt.wantErr, text, tt.want)
+			}
+		})
+	}
+}
+
+func TestASTQueryLanguageExtensions(t *testing.T) {
+	srv, dir := newFeaturesServer(t)
+	writeASTFile(t, filepath.Join(dir, "c.cc"), "int add(int a, int b) { return a + b; }\n")
+	writeASTFile(t, filepath.Join(dir, "h.h"), "int sub(int a, int b) { return a - b; }\n")
+	writeASTFile(t, filepath.Join(dir, "x.tsx"), "function Comp() { return 1; }\n")
+
+	tests := []struct{ lang, pattern, file string }{
+		{"c++", "int $NAME($$$ARGS) { $$$BODY }", "c.cc"},
+		{"c", "int $NAME($$$ARGS) { $$$BODY }", "h.h"},
+		{"typescript", "function $NAME() { $$$BODY }", "x.tsx"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.lang+"/"+tt.file, func(t *testing.T) {
+			text, _ := runAST(t, srv, map[string]interface{}{"pattern": tt.pattern, "language": tt.lang, "paths": []interface{}{dir}})
+			if strings.Contains(text, "scanned 0 files") {
+				t.Errorf("expected %s walked (scanned 0 files), got %q", tt.file, text)
+			}
+		})
+	}
+}
+
+func TestASTQuerySymlinkOutsideRootSkipped(t *testing.T) {
+	srv, dir := newFeaturesServer(t)
+	outside := t.TempDir()
+	writeASTFile(t, filepath.Join(outside, "secret.go"), "package x\n\nfunc Secret() int { return 1 }\n")
+	if err := os.Symlink(filepath.Join(outside, "secret.go"), filepath.Join(dir, "link.go")); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	text, _ := runAST(t, srv, map[string]interface{}{"pattern": "func $NAME() $RET", "language": "go", "paths": []interface{}{dir}})
+	if strings.Contains(text, "Secret") || strings.Contains(text, "link.go") {
+		t.Errorf("symlink target outside root leaked: %q", text)
+	}
+	if !strings.Contains(text, "a.go") {
+		t.Errorf("regular files must still match: %q", text)
+	}
+}
+
+func TestASTQueryFailedFilesFooter(t *testing.T) {
+	srv, dir := newFeaturesServer(t)
+	bad := filepath.Join(dir, "unreadable.go")
+	writeASTFile(t, bad, "package x\n")
+	if err := os.Chmod(bad, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(bad, 0o600) })
+	if f, err := os.Open(bad); err == nil {
+		_ = f.Close()
+		t.Skip("file still readable (running as root)")
+	}
+	text, _ := runAST(t, srv, map[string]interface{}{"pattern": "func $NAME() $RET", "language": "go", "paths": []interface{}{dir}})
+	if !strings.Contains(text, "[1 files failed]") {
+		t.Errorf("expected failure footer, got %q", text)
+	}
+}
+
+func TestASTQueryCursorFingerprintMismatch(t *testing.T) {
+	srv, dir := newFeaturesServer(t)
+	args := func(cur string) map[string]interface{} {
+		m := map[string]interface{}{"pattern": "func $NAME() $RET", "language": "go", "paths": []interface{}{dir}, "max_results": float64(2)}
+		if cur != "" {
+			m["cursor"] = cur
+		}
+		return m
+	}
+	text, _ := runAST(t, srv, args(""))
+	var cur string
+	for _, line := range strings.Split(text, "\n") {
+		if strings.HasPrefix(line, "[cursor: ") {
+			cur = strings.TrimSuffix(strings.Fields(line)[1], ",")
+		}
+	}
+	if cur == "" {
+		t.Fatalf("no cursor in %q", text)
+	}
+	if out, isErr := runAST(t, srv, args(cur)); isErr {
+		t.Fatalf("unchanged tree must accept cursor: %q", out)
+	}
+	writeASTFile(t, filepath.Join(dir, "c.go"), "package main\n\nfunc Zeta() int { return 3 }\n")
+	out, isErr := runAST(t, srv, args(cur))
+	if !isErr || !strings.Contains(out, "results changed") {
+		t.Errorf("expected results-changed error, got isErr=%v %q", isErr, out)
+	}
+}
+
+func TestASTQueryCursorHashCoversInFile(t *testing.T) {
+	a := &astQueryParams{pattern: "p", language: "go"}
+	b := &astQueryParams{pattern: "p", language: "go", inFile: "*.go"}
+	c := &astQueryParams{pattern: "p", language: "go", notInFile: "*.go"}
+	if astQueryHash(a) == astQueryHash(b) || astQueryHash(a) == astQueryHash(c) || astQueryHash(b) == astQueryHash(c) {
+		t.Error("in_file and not_in_file must change the query hash")
+	}
+}
+
+func TestASTQueryCountCapFooter(t *testing.T) {
+	got := buildASTCursorFooter(astCountCap, 0, 50, "h", "fp", true)
+	if !strings.Contains(got, "remaining: 9950+]") {
+		t.Errorf("capped footer: %q", got)
+	}
+	if got := buildASTCursorFooter(3, 0, 50, "h", "fp", false); got != "" {
+		t.Errorf("no footer expected, got %q", got)
+	}
+}
