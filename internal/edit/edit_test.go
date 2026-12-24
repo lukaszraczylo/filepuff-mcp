@@ -1906,3 +1906,49 @@ func TestSpliceContentCRLFNoBareLF(t *testing.T) {
 		}
 	}
 }
+
+func TestIsDeclarationLike(t *testing.T) {
+	tests := []struct {
+		kind string
+		want bool
+	}{
+		{"function_declaration", true},
+		{"method_definition", true},
+		{"type_spec", true},
+		{"function_item", true},
+		{"if_statement", true},
+		{"type_identifier", false},
+		{"field_identifier", false},
+		{"package_identifier", false},
+		{"identifier", false},
+		{"interpreted_string_literal", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.kind, func(t *testing.T) {
+			if got := isDeclarationLike(tt.kind); got != tt.want {
+				t.Errorf("isDeclarationLike(%q) = %v, want %v", tt.kind, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestSortBySpecificityPrefersDeclarationOverLeafIdentifier(t *testing.T) {
+	registry := parser.NewRegistry()
+	defer registry.Close()
+
+	result, err := registry.Parse(context.Background(), "test.go", []byte("package main\n\ntype Foo struct{}\n"))
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	var atLine3 []*sitter.Node
+	parser.WalkTree(result.Tree.RootNode(), func(n *sitter.Node) bool {
+		if n.StartPoint().Row <= 2 && n.EndPoint().Row >= 2 {
+			atLine3 = append(atLine3, n)
+		}
+		return true
+	})
+	first := sortBySpecificity(atLine3)[0].Type()
+	if first == "type_identifier" || first == "source_file" {
+		t.Errorf("first node = %s, want a declaration kind", first)
+	}
+}

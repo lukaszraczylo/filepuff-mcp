@@ -487,16 +487,22 @@ func shouldPrefer(a, b *sitter.Node) bool {
 	return aSize < bSize
 }
 
+// declarationWords are the whole kind words that mark a node as a declaration or statement.
+var declarationWords = map[string]bool{
+	"declaration": true, "definition": true, "statement": true, "spec": true, "clause": true,
+	"function": true, "method": true, "class": true, "struct": true, "interface": true, "type": true,
+	"import": true, "package": true, "module": true, "const": true, "var": true, "let": true,
+}
+
 // isDeclarationLike returns true for node types that represent declarations or statements.
+// It matches whole "_"-separated words, and never a leaf identifier such as type_identifier.
 func isDeclarationLike(nodeType string) bool {
-	// Common declaration/statement patterns across languages
-	declarationPatterns := []string{
-		"declaration", "definition", "statement", "spec", "clause",
-		"function", "method", "class", "struct", "interface", "type",
-		"import", "package", "module", "const", "var", "let",
+	words := strings.Split(nodeType, "_")
+	if words[len(words)-1] == "identifier" {
+		return false
 	}
-	for _, pattern := range declarationPatterns {
-		if strings.Contains(nodeType, pattern) {
+	for _, w := range words {
+		if declarationWords[w] {
 			return true
 		}
 	}
