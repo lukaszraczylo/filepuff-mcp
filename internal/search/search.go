@@ -5,17 +5,36 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	json "github.com/goccy/go-json"
 	"github.com/lukaszraczylo/mcp-filepuff/internal/config"
 	"github.com/lukaszraczylo/mcp-filepuff/internal/util"
-	"github.com/lukaszraczylo/mcp-filepuff/pkg/errors"
+	mcperrors "github.com/lukaszraczylo/mcp-filepuff/pkg/errors"
 	"github.com/lukaszraczylo/mcp-filepuff/pkg/protocol"
+)
+
+const (
+	// maxCollected bounds the matches kept in memory; ripgrep is killed once reached.
+	maxCollected = 10000
+	// maxLineBytes bounds one ripgrep JSON line (a match on a very long source line).
+	maxLineBytes = 16 << 20
+	// maxStderrBytes bounds the captured ripgrep stderr.
+	maxStderrBytes = 64 << 10
+	// maxTextBytes bounds the match and context text kept per line.
+	maxTextBytes = 4096
+	// maxWarningBytes bounds ripgrep stderr copied into a warning.
+	maxWarningBytes = 500
+	// pipeBufferBytes is the read buffer size for ripgrep output.
+	pipeBufferBytes = 64 << 10
 )
 
 // Searcher provides text search functionality using ripgrep.
@@ -27,9 +46,11 @@ type Searcher struct {
 
 // Request represents a search request.
 type Request struct {
-	Pattern        string
-	Paths          []string
-	FileTypes      []string
+	Pattern   string
+	Paths     []string
+	FileTypes []string
+	// Globs are ripgrep --glob filters. A leading "!" excludes. Absolute paths and ".." are rejected.
+	Globs          []string
 	ContextLines   int
 	MaxResults     int
 	IgnoreCase     bool
@@ -56,9 +77,12 @@ type ContextLines struct {
 
 // SearchResults holds the complete search results.
 type SearchResults struct {
-	Results   []Result `json:"results"`
-	Truncated bool     `json:"truncated"`
+	Results []Result `json:"results"`
+	// Warnings lists non-fatal problems such as unreadable files or dropped paths.
+	Warnings  []string `json:"warnings,omitempty"`
 	Total     int      `json:"total"`
+	Truncated bool     `json:"truncated"`
+	capped    bool
 }
 
 // ripgrep JSON output types
@@ -67,32 +91,39 @@ type rgMessage struct {
 	Data json.RawMessage `json:"data"`
 }
 
+// rgText is ripgrep's text-or-bytes value; non-UTF-8 data arrives base64 in Bytes.
+type rgText struct {
+	Text  string `json:"text"`
+	Bytes string `json:"bytes"`
+}
+
+func (t rgText) String() string {
+	if t.Bytes == "" {
+		return t.Text
+	}
+	raw, err := base64.StdEncoding.DecodeString(t.Bytes)
+	if err != nil {
+		return ""
+	}
+	return strings.ToValidUTF8(string(raw), "\uFFFD")
+}
+
 type rgMatch struct {
-	Path struct {
-		Text string `json:"text"`
-	} `json:"path"`
-	Lines struct {
-		Text string `json:"text"`
-	} `json:"lines"`
+	Path       rgText `json:"path"`
+	Lines      rgText `json:"lines"`
 	Submatches []struct {
-		Match struct {
-			Text string `json:"text"`
-		} `json:"match"`
-		Start int `json:"start"`
-		End   int `json:"end"`
+		Match rgText `json:"match"`
+		Start int    `json:"start"`
+		End   int    `json:"end"`
 	} `json:"submatches"`
 	LineNumber     int `json:"line_number"`
 	AbsoluteOffset int `json:"absolute_offset"`
 }
 
 type rgContext struct {
-	Path struct {
-		Text string `json:"text"`
-	} `json:"path"`
-	Lines struct {
-		Text string `json:"text"`
-	} `json:"lines"`
-	LineNumber int `json:"line_number"`
+	Path       rgText `json:"path"`
+	Lines      rgText `json:"lines"`
+	LineNumber int    `json:"line_number"`
 }
 
 type rgSummary struct {
@@ -110,12 +141,25 @@ type rgSummary struct {
 	} `json:"stats"`
 }
 
+// limitedBuffer keeps at most max bytes and silently drops the rest.
+type limitedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	if room := b.max - b.buf.Len(); room > 0 {
+		b.buf.Write(p[:min(room, len(p))])
+	}
+	return len(p), nil
+}
+
 // New creates a new Searcher instance.
 func New(cfg *config.Config, logger *slog.Logger) (*Searcher, error) {
 	// Detect ripgrep binary
 	rgPath, err := exec.LookPath("rg")
 	if err != nil {
-		return nil, errors.NewRipgrepNotFound()
+		return nil, mcperrors.NewRipgrepNotFound()
 	}
 
 	return &Searcher{
@@ -125,65 +169,133 @@ func New(cfg *config.Config, logger *slog.Logger) (*Searcher, error) {
 	}, nil
 }
 
-// Search executes a search and returns results.
+// Search executes a search and returns results sorted by file, line and column.
+// ripgrep is stopped once maxCollected matches are read, so Total can be a lower bound.
 func (s *Searcher) Search(ctx context.Context, req *Request) (*SearchResults, error) {
 	if req.Pattern == "" {
-		return nil, errors.New(errors.ErrInvalidPattern, "pattern cannot be empty").
+		return nil, mcperrors.New(mcperrors.ErrInvalidPattern, "pattern cannot be empty").
 			WithRemediation("Provide a non-empty search pattern")
+	}
+
+	if err := validateGlobs(req.Globs); err != nil {
+		return nil, err
 	}
 
 	// Validate that at least one provided path is allowed
 	if err := s.validatePaths(req.Paths); err != nil {
 		return nil, err
 	}
+	_, dropped := s.splitPaths(req.Paths)
 
 	// Build ripgrep command
 	args := s.buildArgs(req)
 
 	s.logger.Debug("executing ripgrep", "args", args)
 
-	// Create command with timeout
-	ctx, cancel := context.WithTimeout(ctx, s.cfg.SearchTimeout)
+	// timeoutCtx bounds the whole search. stopCtx also lets us kill rg once enough results are read.
+	timeoutCtx, cancel := context.WithTimeout(ctx, s.cfg.SearchTimeout)
 	defer cancel()
+	stopCtx, stop := context.WithCancel(timeoutCtx)
+	defer stop()
 
-	cmd := exec.CommandContext(ctx, s.rgPath, args...) // #nosec G204 - rgPath is validated at initialization
+	cmd := exec.CommandContext(stopCtx, s.rgPath, args...) // #nosec G204 - rgPath is validated at initialization
 
 	// Set working directory to workspace root
 	cmd.Dir = s.cfg.WorkspaceRoot
 
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	// Run command - ripgrep returns exit code 1 for no matches, which is not an error
-	err := cmd.Run()
+	stderr := &limitedBuffer{max: maxStderrBytes}
+	cmd.Stderr = stderr
+	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		if ctx.Err() == context.DeadlineExceeded {
-			return nil, errors.NewSearchTimeout(req.Pattern, s.cfg.SearchTimeout.String())
-		}
-		// Exit code 1 means no matches, which is fine
-		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {
-			return &SearchResults{Results: []Result{}, Total: 0}, nil
-		}
-		// Exit code 2 means error
-		if stderr.Len() > 0 {
-			return nil, errors.Wrap(errors.ErrSearchFailed, "ripgrep search failed", err).
-				WithContext("pattern", req.Pattern).
-				WithContext("stderr", stderr.String()).
-				WithRemediation("Check search pattern syntax and ensure files are readable")
-		}
-		return nil, errors.Wrap(errors.ErrSearchFailed, "ripgrep search failed", err).
+		return nil, mcperrors.Wrap(mcperrors.ErrSearchFailed, "ripgrep search failed", err).
+			WithContext("pattern", req.Pattern)
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, mcperrors.Wrap(mcperrors.ErrSearchFailed, "ripgrep search failed", err).
 			WithContext("pattern", req.Pattern).
-			WithRemediation("Check search pattern syntax and ensure ripgrep is functioning correctly")
+			WithRemediation("Ensure ripgrep is installed and executable")
 	}
 
-	// Parse JSON output
-	return s.parseOutput(&stdout, req.MaxResults)
+	results, parseErr := s.parseOutput(stdout, req.MaxResults)
+	if results != nil && results.capped {
+		stop()
+	}
+	waitErr := cmd.Wait()
+
+	if errors.Is(timeoutCtx.Err(), context.DeadlineExceeded) {
+		return nil, mcperrors.NewSearchTimeout(req.Pattern, s.cfg.SearchTimeout.String())
+	}
+	if parseErr != nil {
+		return nil, parseErr
+	}
+
+	if len(dropped) > 0 {
+		results.Warnings = append(results.Warnings,
+			fmt.Sprintf("ignored paths outside the workspace root: %s", strings.Join(dropped, ", ")))
+	}
+
+	if waitErr != nil && !results.capped {
+		var exitErr *exec.ExitError
+		if errors.As(waitErr, &exitErr) && exitErr.ExitCode() == 1 {
+			return results, nil // no matches
+		}
+		msg := strings.TrimSpace(stderr.buf.String())
+		// Exit code 2 with matches means partial results, such as unreadable files.
+		if len(results.Results) > 0 && exitErr != nil && exitErr.ExitCode() == 2 {
+			results.Warnings = append(results.Warnings, "ripgrep reported errors: "+truncateWarning(msg))
+			return results, nil
+		}
+		err := mcperrors.Wrap(mcperrors.ErrSearchFailed, "ripgrep search failed", waitErr).
+			WithContext("pattern", req.Pattern)
+		if msg != "" {
+			return nil, err.WithContext("stderr", msg).
+				WithRemediation("Check search pattern syntax and ensure files are readable")
+		}
+		return nil, err.WithRemediation("Check search pattern syntax and ensure ripgrep is functioning correctly")
+	}
+	if results.capped {
+		results.Warnings = append(results.Warnings,
+			fmt.Sprintf("search stopped after %d matches, so total is a lower bound and later pages can differ", maxCollected))
+	}
+
+	return results, nil
+}
+
+func truncateWarning(msg string) string {
+	if len(msg) <= maxWarningBytes {
+		return msg
+	}
+	return msg[:util.RuneBoundary(msg, maxWarningBytes)] + "..."
+}
+
+// validateGlobs rejects globs that could escape the workspace.
+func validateGlobs(globs []string) error {
+	for _, g := range globs {
+		pat := strings.TrimPrefix(g, "!")
+		if pat == "" {
+			return mcperrors.New(mcperrors.ErrInvalidPattern, "glob cannot be empty").
+				WithRemediation("Provide a non-empty glob such as *.go or !vendor/**")
+		}
+		if filepath.IsAbs(pat) || strings.HasPrefix(pat, "/") {
+			return mcperrors.New(mcperrors.ErrInvalidPattern, "glob must not be an absolute path").
+				WithContext("glob", g).
+				WithRemediation("Use a relative glob such as src/**/*.go")
+		}
+		for _, seg := range strings.Split(filepath.ToSlash(pat), "/") {
+			if seg == ".." {
+				return mcperrors.New(mcperrors.ErrInvalidPattern, "glob must not contain '..'").
+					WithContext("glob", g).
+					WithRemediation("Use the paths parameter to select directories")
+			}
+		}
+	}
+	return nil
 }
 
 // buildArgs builds the ripgrep command arguments.
 func (s *Searcher) buildArgs(req *Request) []string {
-	args := []string{"--json"}
+	// --no-config stops RIPGREP_CONFIG_PATH from changing flags we depend on.
+	args := []string{"--json", "--no-config"}
 
 	// Add context lines
 	if req.ContextLines > 0 {
@@ -210,36 +322,48 @@ func (s *Searcher) buildArgs(req *Request) []string {
 		args = append(args, "--follow")
 	}
 
-	// Include hidden files
+	// Include hidden files, but never .git internals.
 	if req.IncludeHidden {
-		args = append(args, "--hidden")
+		args = append(args, "--hidden", "--glob=!.git/")
 	}
 
-	// Respect .gitignore (default behavior for rg)
-	if !s.cfg.RespectGitignore {
+	for _, g := range req.Globs {
+		args = append(args, "--glob="+g)
+	}
+
+	// Respect .gitignore; --no-require-git applies it outside git repositories too.
+	if s.cfg.RespectGitignore {
+		args = append(args, "--no-require-git")
+	} else {
 		args = append(args, "--no-ignore")
 	}
-
-	// Result cap enforced in-process by parseOutput. rg has no cross-file
-	// total-count flag in stable releases, so we don't pass one; --max-count is
-	// per-file and would miss results unevenly.
 
 	// Add pattern
 	args = append(args, "--", req.Pattern)
 
 	// Add paths (default to current directory which is workspace root)
 	if len(req.Paths) > 0 {
-		for _, p := range req.Paths {
-			// Validate path is within workspace
-			if s.cfg.IsPathAllowed(p) {
-				args = append(args, p)
-			}
-		}
+		kept, _ := s.splitPaths(req.Paths)
+		args = append(args, kept...)
 	} else {
 		args = append(args, ".")
 	}
 
 	return args
+}
+
+// splitPaths resolves paths against the workspace root and separates the
+// allowed absolute paths from the ones outside the workspace.
+func (s *Searcher) splitPaths(paths []string) (kept, dropped []string) {
+	for _, p := range paths {
+		abs := s.cfg.ResolvePath(p)
+		if s.cfg.IsPathAllowed(abs) {
+			kept = append(kept, abs)
+		} else {
+			dropped = append(dropped, p)
+		}
+	}
+	return kept, dropped
 }
 
 // validatePaths checks that at least one caller-provided path is allowed.
@@ -248,127 +372,202 @@ func (s *Searcher) validatePaths(paths []string) error {
 	if len(paths) == 0 {
 		return nil // no explicit paths — will default to workspace root
 	}
-	for _, p := range paths {
-		if s.cfg.IsPathAllowed(p) {
-			return nil
-		}
+	if kept, _ := s.splitPaths(paths); len(kept) > 0 {
+		return nil
 	}
-	return errors.New(errors.ErrPathNotAllowed, "all provided search paths are outside the workspace root").
+	return mcperrors.New(mcperrors.ErrPathNotAllowed, "all provided search paths are outside the workspace root").
 		WithContext("paths", fmt.Sprintf("%v", paths)).
 		WithRemediation("Provide paths within the workspace root")
 }
 
 // resultPathAllowed reports whether a ripgrep result path is within the
-// workspace root. ripgrep runs with Dir=WorkspaceRoot and emits paths relative
-// to it, so a relative path is joined to the root before the check; IsPathAllowed
+// workspace root. ripgrep runs with Dir=WorkspaceRoot and may emit relative
+// paths, so a relative path is joined to the root before the check; IsPathAllowed
 // then resolves symlinks, rejecting any path that --follow led outside the root.
 func (s *Searcher) resultPathAllowed(p string) bool {
-	if !filepath.IsAbs(p) {
-		p = filepath.Join(s.cfg.WorkspaceRoot, p)
-	}
-	return s.cfg.IsPathAllowed(p)
+	return s.cfg.IsPathAllowed(s.cfg.ResolvePath(p))
 }
 
-// parseOutput parses ripgrep JSON output.
-func (s *Searcher) parseOutput(output *bytes.Buffer, maxResults int) (*SearchResults, error) {
+// displayPath cleans a ripgrep path and makes it workspace-relative when it lies under the root.
+func (s *Searcher) displayPath(p string) string {
+	p = filepath.Clean(p)
+	if !filepath.IsAbs(p) {
+		return p
+	}
+	root, err := filepath.Abs(s.cfg.WorkspaceRoot)
+	if err != nil {
+		return p
+	}
+	rel, err := filepath.Rel(root, p)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return p
+	}
+	return rel
+}
+
+// readLine reads one line of any length. Lines over max bytes are discarded and reported as tooLong.
+func readLine(r *bufio.Reader, max int) (line []byte, tooLong bool, err error) {
+	for {
+		chunk, rerr := r.ReadSlice('\n')
+		if !tooLong {
+			if len(line)+len(chunk) > max {
+				tooLong = true
+				line = nil
+			} else {
+				line = append(line, chunk...)
+			}
+		}
+		if errors.Is(rerr, bufio.ErrBufferFull) {
+			continue
+		}
+		return line, tooLong, rerr
+	}
+}
+
+func capText(s string) string {
+	if len(s) <= maxTextBytes {
+		return s
+	}
+	return s[:util.RuneBoundary(s, maxTextBytes)]
+}
+
+// parseOutput reads ripgrep JSON output until EOF or maxCollected matches.
+// Results are sorted by file, line and column before maxResults is applied.
+func (s *Searcher) parseOutput(r io.Reader, maxResults int) (*SearchResults, error) {
 	results := &SearchResults{
 		Results: []Result{},
 	}
+	limit := max(maxCollected, maxResults)
+	matches := 0
+	skippedLong := 0
 
 	// Track before-context lines linearly: accumulate context lines until the next match consumes them.
 	var pendingBefore []string
 	pendingFile := ""
+	// lastKept is the index of the newest kept match, or -1 after a dropped match,
+	// so after-context never attaches to a different result.
+	lastKept := -1
 
-	scanner := bufio.NewScanner(output)
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
+	reader := bufio.NewReaderSize(r, pipeBufferBytes)
+loop:
+	for {
+		line, tooLong, rerr := readLine(reader, maxLineBytes)
+		if tooLong {
+			skippedLong++
 		}
+		if len(bytes.TrimSpace(line)) > 0 {
+			var msg rgMessage
+			if err := json.Unmarshal(line, &msg); err != nil {
+				s.logger.Debug("failed to parse ripgrep output line", "error", err)
+			} else {
+				switch msg.Type {
+				case "match":
+					var match rgMatch
+					if err := json.Unmarshal(msg.Data, &match); err != nil {
+						break
+					}
+					path := match.Path.String()
+					matches++
 
-		var msg rgMessage
-		if err := json.Unmarshal(line, &msg); err != nil {
-			s.logger.Debug("failed to parse ripgrep output line", "error", err, "line", string(line))
-			continue
-		}
+					// Defense in depth: never surface a file outside the workspace root.
+					// ripgrep with --follow can traverse a symlink whose target lives
+					// outside the root; dropping those matches keeps search from
+					// leaking external file content.
+					if !s.resultPathAllowed(path) {
+						lastKept = -1
+						break
+					}
 
-		switch msg.Type {
-		case "match":
-			var match rgMatch
-			if err := json.Unmarshal(msg.Data, &match); err != nil {
-				continue
-			}
+					if len(results.Results) >= limit {
+						results.capped = true
+						break loop
+					}
 
-			// Defense in depth: never surface a file outside the workspace root.
-			// ripgrep with --follow (default on) can traverse a symlink whose
-			// target lives outside the root; dropping those matches keeps search
-			// from leaking external file content.
-			if !s.resultPathAllowed(match.Path.Text) {
-				continue
-			}
+					display := s.displayPath(path)
+					result := Result{
+						File:      display,
+						Line:      match.LineNumber,
+						MatchText: capText(strings.TrimRight(match.Lines.String(), "\n\r")),
+						Language:  protocol.DetectLanguage(display),
+					}
 
-			// Check max results
-			if maxResults > 0 && len(results.Results) >= maxResults {
-				results.Truncated = true
-				continue
-			}
+					// Add column from first submatch
+					if len(match.Submatches) > 0 {
+						result.Column = match.Submatches[0].Start + 1 // 1-indexed
+					}
 
-			result := Result{
-				File:      match.Path.Text,
-				Line:      match.LineNumber,
-				MatchText: strings.TrimRight(match.Lines.Text, "\n\r"),
-				Language:  protocol.DetectLanguage(match.Path.Text),
-			}
-
-			// Add column from first submatch
-			if len(match.Submatches) > 0 {
-				result.Column = match.Submatches[0].Start + 1 // 1-indexed
-			}
-
-			// Attach pending before-context if it belongs to this file
-			if pendingFile == match.Path.Text && len(pendingBefore) > 0 {
-				result.Context.Before = pendingBefore
-			}
-			pendingBefore = nil
-			pendingFile = ""
-
-			results.Results = append(results.Results, result)
-
-		case "context":
-			var ctx rgContext
-			if err := json.Unmarshal(msg.Data, &ctx); err != nil {
-				continue
-			}
-
-			lineText := strings.TrimRight(ctx.Lines.Text, "\n\r")
-
-			isAfter := false
-			if len(results.Results) > 0 {
-				last := &results.Results[len(results.Results)-1]
-				if last.File == ctx.Path.Text && ctx.LineNumber > last.Line {
-					last.Context.After = append(last.Context.After, lineText)
-					isAfter = true
-				}
-			}
-			if !isAfter {
-				if pendingFile != ctx.Path.Text {
+					// Attach pending before-context if it belongs to this file
+					if pendingFile == path && len(pendingBefore) > 0 {
+						result.Context.Before = pendingBefore
+					}
 					pendingBefore = nil
-					pendingFile = ctx.Path.Text
-				}
-				pendingBefore = append(pendingBefore, lineText)
-			}
+					pendingFile = ""
 
-		case "summary":
-			var summary rgSummary
-			if err := json.Unmarshal(msg.Data, &summary); err != nil {
-				continue
+					results.Results = append(results.Results, result)
+					lastKept = len(results.Results) - 1
+
+				case "context":
+					var ctx rgContext
+					if err := json.Unmarshal(msg.Data, &ctx); err != nil {
+						break
+					}
+
+					path := ctx.Path.String()
+					lineText := capText(strings.TrimRight(ctx.Lines.String(), "\n\r"))
+
+					if lastKept >= 0 {
+						last := &results.Results[lastKept]
+						if last.File == s.displayPath(path) && ctx.LineNumber > last.Line {
+							last.Context.After = append(last.Context.After, lineText)
+							break
+						}
+					}
+					if pendingFile != path {
+						pendingBefore = nil
+						pendingFile = path
+					}
+					pendingBefore = append(pendingBefore, lineText)
+
+				case "summary":
+					var summary rgSummary
+					if err := json.Unmarshal(msg.Data, &summary); err != nil {
+						break
+					}
+					results.Total = summary.Stats.Matches
+				}
 			}
-			results.Total = summary.Stats.Matches
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				break
+			}
+			return nil, fmt.Errorf("error reading ripgrep output: %w", rerr)
 		}
 	}
 
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("error reading ripgrep output: %w", err)
+	if skippedLong > 0 {
+		results.Warnings = append(results.Warnings,
+			fmt.Sprintf("skipped %d match lines longer than %d bytes", skippedLong, maxLineBytes))
+	}
+	results.Total = max(results.Total, matches)
+
+	sort.SliceStable(results.Results, func(i, j int) bool {
+		a, b := results.Results[i], results.Results[j]
+		if a.File != b.File {
+			return a.File < b.File
+		}
+		if a.Line != b.Line {
+			return a.Line < b.Line
+		}
+		return a.Column < b.Column
+	})
+
+	if maxResults > 0 && len(results.Results) > maxResults {
+		results.Results = results.Results[:maxResults]
+		results.Truncated = true
+	}
+	if results.capped {
+		results.Truncated = true
 	}
 
 	return results, nil
