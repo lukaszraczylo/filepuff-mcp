@@ -13,6 +13,7 @@ import (
 
 	"github.com/lukaszraczylo/mcp-filepuff/internal/config"
 	"github.com/lukaszraczylo/mcp-filepuff/internal/edit"
+	"github.com/lukaszraczylo/mcp-filepuff/internal/format"
 	"github.com/lukaszraczylo/mcp-filepuff/internal/lsp"
 	"github.com/lukaszraczylo/mcp-filepuff/internal/parser"
 	"github.com/lukaszraczylo/mcp-filepuff/internal/query"
@@ -67,6 +68,14 @@ func New(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 		editor:   edit.NewEngineWithValidator(parserRegistry, cfg.IsPathAllowed),
 		readSem:  make(chan struct{}, MaxConcurrentReads),
 		querySem: make(chan struct{}, MaxConcurrentQueries),
+	}
+
+	if len(cfg.Formatters) > 0 {
+		timeout := cfg.FormatterTimeout
+		if timeout <= 0 {
+			timeout = config.DefaultFormatterTimeout
+		}
+		s.editor.SetFormatter(format.New(cfg.Formatters, cfg.WorkspaceRoot, timeout, cfg.MaxEditSize))
 	}
 
 	// Initialize searcher
@@ -390,6 +399,9 @@ func (s *Server) registerTools() {
 			),
 			mcp.WithString("expected_hash",
 				mcp.Description("Etag from file_read (at least 8 hex chars, a prefix of the 16-hex hash). If the file differs, the edit aborts with \"file changed on disk\"."),
+			),
+			mcp.WithBoolean("format",
+				mcp.Description("Run the language formatter configured with MCP_FORMATTERS on the new content (default true). Set false to skip it. No effect when no formatter is configured."),
 			),
 			mcp.WithString("response",
 				mcp.Enum("count", "diff", "none"),

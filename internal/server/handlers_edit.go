@@ -60,6 +60,7 @@ func (s *Server) handleEdit(ctx context.Context, request mcp.CallToolRequest) (*
 		ExpectedHash: request.GetString("expected_hash", ""),
 		MaxFileSize:  s.cfg.MaxFileSize,
 		MaxEditSize:  s.cfg.MaxEditSize,
+		NoFormat:     !request.GetBool("format", true),
 		Selector: edit.ASTSelector{
 			Kind:        request.GetString("selector_kind", ""),
 			Name:        selectorName,
@@ -89,22 +90,35 @@ func (s *Server) handleEdit(ctx context.Context, request mcp.CallToolRequest) (*
 		respMode = "count"
 	}
 
+	notes := formatNotes(result)
 	switch respMode {
 	case "none":
-		return mcp.NewToolResultText(""), nil
+		return mcp.NewToolResultText(strings.TrimPrefix(notes, "\n")), nil
 
 	case "count":
 		// Compute +added/-removed line counts from the unified diff.
 		added, removed := countDiffLines(result.Diff)
-		return mcp.NewToolResultText(fmt.Sprintf("+%d -%d", added, removed)), nil
+		return mcp.NewToolResultText(fmt.Sprintf("+%d -%d", added, removed) + notes), nil
 
 	case "diff":
-		return mcp.NewToolResultText(fencedDiff(result.Diff)), nil
+		return mcp.NewToolResultText(fencedDiff(result.Diff) + notes), nil
 
 	default:
 		// Fallback: treat unknown values as "diff" for safety.
-		return mcp.NewToolResultText(fencedDiff(result.Diff)), nil
+		return mcp.NewToolResultText(fencedDiff(result.Diff) + notes), nil
 	}
+}
+
+// formatNotes reports on its own lines that the formatter ran or why it did not.
+func formatNotes(result *edit.EditResult) string {
+	var notes string
+	if result.Formatted {
+		notes += "\nformatted: true"
+	}
+	if result.FormatWarning != "" {
+		notes += "\nwarning: " + result.FormatWarning
+	}
+	return notes
 }
 
 // fencedDiff wraps a unified diff in a ```diff code fence. No "Diff:" label is

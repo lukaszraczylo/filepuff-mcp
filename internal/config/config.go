@@ -3,18 +3,21 @@ package config
 
 import (
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	json "github.com/goccy/go-json"
+	"github.com/lukaszraczylo/mcp-filepuff/pkg/protocol"
 )
 
 // Config holds all configuration options for the MCP server.
 type Config struct {
-	Formatters                 map[string]string `json:"formatters"`
+	Formatters                 map[string]string `json:"-"`
 	WorkspaceRoot              string            `json:"workspace_root"`
+	FormatterTimeout           time.Duration     `json:"-"`
 	LSPTimeout                 time.Duration     `json:"lsp_timeout"`
 	SearchTimeout              time.Duration     `json:"search_timeout"`
 	MaxFileSize                int64             `json:"max_file_size"`
@@ -32,6 +35,7 @@ type Config struct {
 const (
 	DefaultLSPTimeout                 = 10 * time.Second
 	DefaultSearchTimeout              = 30 * time.Second
+	DefaultFormatterTimeout           = 5 * time.Second
 	DefaultMaxFileSize                = 10 * 1024 * 1024 // 10 MB
 	DefaultMaxParseSize               = 10 * 1024 * 1024 // 10 MB
 	DefaultMaxSearchResults           = 50
@@ -45,6 +49,7 @@ func Default() *Config {
 		WorkspaceRoot:              ".",
 		LSPTimeout:                 DefaultLSPTimeout,
 		SearchTimeout:              DefaultSearchTimeout,
+		FormatterTimeout:           DefaultFormatterTimeout,
 		MaxFileSize:                DefaultMaxFileSize,
 		MaxParseSize:               DefaultMaxParseSize,
 		MaxSearchResults:           DefaultMaxSearchResults,
@@ -118,6 +123,13 @@ func applyFileConfig(cfg *Config, data []byte) error {
 	if err := json.Unmarshal(data, cfg); err != nil {
 		return err
 	}
+	// Formatters run commands, so only the trusted environment can set them.
+	var keys map[string]json.RawMessage
+	if json.Unmarshal(data, &keys) == nil {
+		if _, ok := keys["formatters"]; ok {
+			slog.Warn("ignoring formatters in .mcp-filepuff.json: it is untrusted, use MCP_FORMATTERS")
+		}
+	}
 	cfg.AllowWorktrees = cfg.AllowWorktrees && allowWorktrees
 	cfg.FollowSymlinks = cfg.FollowSymlinks && followSymlinks
 	return nil
@@ -142,6 +154,16 @@ func (c *Config) loadFromEnv() {
 		}
 	}
 
+	if v := os.Getenv("MCP_FORMATTER_TIMEOUT"); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			c.FormatterTimeout = d
+		}
+	}
+
+	if v := os.Getenv("MCP_FORMATTERS"); v != "" {
+		c.Formatters = parseFormatters(v)
+	}
+
 	if v := os.Getenv("MCP_ENABLE_LSP"); v == "false" || v == "0" {
 		c.EnableLSP = false
 	}
@@ -157,6 +179,30 @@ func (c *Config) loadFromEnv() {
 	if v := os.Getenv("MCP_ALLOW_WORKTREES"); v == "false" || v == "0" {
 		c.AllowWorktrees = false
 	}
+}
+
+// parseFormatters decodes MCP_FORMATTERS, a JSON object of language name to
+// command line. Bad input is logged and skipped so startup never fails.
+func parseFormatters(raw string) map[string]string {
+	formatters := make(map[string]string)
+	var entries map[string]string
+	if err := json.Unmarshal([]byte(raw), &entries); err != nil {
+		slog.Warn("ignoring MCP_FORMATTERS: invalid JSON object", "error", err)
+		return formatters
+	}
+	for name, command := range entries {
+		lang := protocol.ParseLanguage(name)
+		if lang == protocol.LangUnknown {
+			slog.Warn("ignoring MCP_FORMATTERS entry: unknown language", "language", name)
+			continue
+		}
+		if strings.TrimSpace(command) == "" {
+			slog.Warn("ignoring MCP_FORMATTERS entry: empty command", "language", name)
+			continue
+		}
+		formatters[string(lang)] = command
+	}
+	return formatters
 }
 
 // ResolvePath returns path as an absolute, cleaned path. A relative path is

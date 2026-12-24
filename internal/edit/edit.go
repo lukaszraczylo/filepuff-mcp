@@ -48,6 +48,8 @@ type ASTEdit struct {
 	MaxFileSize int64 `json:"-"`
 	// MaxEditSize caps len(NewContent); 0 disables the cap.
 	MaxEditSize int64 `json:"-"`
+	// NoFormat skips the configured formatter.
+	NoFormat bool `json:"-"`
 }
 
 // ASTSelector specifies how to find the target node.
@@ -74,7 +76,15 @@ type EditResult struct {
 	NewContent      string `json:"new_content,omitempty"`
 	Error           string `json:"error,omitempty"`
 	Success         bool   `json:"success"`
+	FormatWarning   string `json:"format_warning,omitempty"`
 	Applied         bool   `json:"applied"`
+	Formatted       bool   `json:"formatted,omitempty"`
+}
+
+// Formatter rewrites content for file. ran reports that it produced out. On failure it
+// returns the input and a warning.
+type Formatter interface {
+	Format(ctx context.Context, file string, content []byte) (out []byte, ran bool, warning string)
 }
 
 // Engine performs AST-aware edits.
@@ -86,7 +96,19 @@ type Engine struct {
 	// workspace root) immediately before a write. Injected to avoid coupling
 	// edit to config; nil disables the check (used in unit tests).
 	pathAllowed func(string) bool
+	formatter   Formatter
 	locksMu     sync.Mutex
+}
+
+// SetFormatter sets the formatter run on new content. Call it before the engine serves edits.
+func (e *Engine) SetFormatter(f Formatter) { e.formatter = f }
+
+// format runs the formatter unless the edit or the engine disables it.
+func (e *Engine) format(ctx context.Context, edit *ASTEdit, content []byte) (out []byte, ran bool, warning string) {
+	if e.formatter == nil || edit.NoFormat {
+		return content, false, ""
+	}
+	return e.formatter.Format(ctx, edit.File, content)
 }
 
 // NewEngine creates a new edit engine with no write-time path validation.
@@ -198,13 +220,21 @@ func (e *Engine) performEdit(ctx context.Context, edit *ASTEdit, apply bool) (*E
 		return &EditResult{Success: true, Applied: false}, nil
 	}
 
+	newContent, formatted, fmtWarn := e.format(ctx, edit, newContent)
+	if bytes.Equal(content, newContent) {
+		return &EditResult{Success: true, Applied: false, Formatted: formatted, FormatWarning: fmtWarn}, nil
+	}
+
 	if validate {
 		if err := e.validateSyntax(ctx, edit.File, newContent, origErrs); err != nil {
 			return failResult(err), nil
 		}
 	}
 
-	result := &EditResult{Success: true, Diff: e.generateDiff(string(content), string(newContent), edit.File)}
+	result := &EditResult{
+		Success: true, Diff: e.generateDiff(string(content), string(newContent), edit.File),
+		Formatted: formatted, FormatWarning: fmtWarn,
+	}
 	if apply {
 		if err := e.writeAtomic(edit.File, target, newContent, info); err != nil {
 			return failResult(writeFailure(edit.File, err)), nil
@@ -249,12 +279,16 @@ func (e *Engine) performCreate(ctx context.Context, edit *ASTEdit, target string
 	if looksBinary(content) {
 		return failResult(errors.NewInvalidEditError("new_content contains NUL bytes")), nil
 	}
+	content, formatted, fmtWarn := e.format(ctx, edit, content)
 	if protocol.DetectLanguage(edit.File) != protocol.LangUnknown {
 		if err := e.validateSyntax(ctx, edit.File, content, 0); err != nil {
 			return failResult(err), nil
 		}
 	}
-	result := &EditResult{Success: true, Diff: e.generateDiff("", edit.NewContent, edit.File)}
+	result := &EditResult{
+		Success: true, Diff: e.generateDiff("", string(content), edit.File),
+		Formatted: formatted, FormatWarning: fmtWarn,
+	}
 	if apply {
 		if err := e.createNew(edit.File, target, content); err != nil {
 			return failResult(writeFailure(edit.File, err)), nil
