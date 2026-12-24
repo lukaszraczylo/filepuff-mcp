@@ -3,16 +3,25 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"os"
+	"os/signal"
+	"syscall"
 
 	"github.com/lukaszraczylo/mcp-filepuff/internal/config"
 	"github.com/lukaszraczylo/mcp-filepuff/internal/server"
 	telemetry "github.com/lukaszraczylo/oss-telemetry"
 )
 
-var version = "dev"
+// Set by goreleaser via -X flags.
+var (
+	version = "dev"
+	commit  = "none"
+	date    = "unknown"
+)
 
 func main() {
 	// Parse command line flags
@@ -20,8 +29,14 @@ func main() {
 		workspaceRoot = flag.String("workspace", "", "Workspace root directory (default: current directory)")
 		logLevel      = flag.String("log-level", "info", "Log level (debug, info, warn, error)")
 		logFile       = flag.String("log-file", "", "Log file path (default: stderr)")
+		showVersion   = flag.Bool("version", false, "Print version, commit and build date, then exit")
 	)
 	flag.Parse()
+
+	if *showVersion {
+		fmt.Printf("mcp-filepuff %s (commit %s, built %s)\n", version, commit, date)
+		return
+	}
 
 	telemetry.Send("mcp-filepuff", version)
 
@@ -47,25 +62,33 @@ func main() {
 		os.Exit(1)
 	}
 
-	ctx := context.Background()
-	if err := srv.Run(ctx); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	if err := srv.Run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+		stop()
 		logger.Error("server error", "error", err)
 		os.Exit(1)
 	}
 }
 
-func setupLogger(level string, logFile string) *slog.Logger {
-	var logLevel slog.Level
-	switch level {
+// levelFromName maps a -log-level value to a slog level. ok is false for unknown names.
+func levelFromName(name string) (level slog.Level, ok bool) {
+	switch name {
 	case "debug":
-		logLevel = slog.LevelDebug
+		return slog.LevelDebug, true
+	case "info":
+		return slog.LevelInfo, true
 	case "warn":
-		logLevel = slog.LevelWarn
+		return slog.LevelWarn, true
 	case "error":
-		logLevel = slog.LevelError
+		return slog.LevelError, true
 	default:
-		logLevel = slog.LevelInfo
+		return slog.LevelInfo, false
 	}
+}
+
+func setupLogger(level string, logFile string) *slog.Logger {
+	logLevel, levelKnown := levelFromName(level)
 
 	opts := &slog.HandlerOptions{
 		Level: logLevel,
@@ -95,6 +118,10 @@ func setupLogger(level string, logFile string) *slog.Logger {
 			"file", logFile,
 			"error", logFileErr,
 		)
+	}
+
+	if !levelKnown {
+		logger.Warn("unknown log level, using info", "level", level)
 	}
 
 	return logger

@@ -1,7 +1,12 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -728,5 +733,196 @@ func TestHandleFileSearchVerbose(t *testing.T) {
 	}
 	if !strings.Contains(textContent.Text, "Found ") {
 		t.Errorf("verbose=true should emit preamble, got:\n%s", textContent.Text)
+	}
+}
+
+func rpc(t *testing.T, srv *Server, method string, params string) map[string]any {
+	t.Helper()
+	msg := `{"jsonrpc":"2.0","id":1,"method":"` + method + `","params":` + params + `}`
+	resp := srv.mcp.HandleMessage(context.Background(), []byte(msg))
+	b, err := json.Marshal(resp)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	return out
+}
+
+func listedTools(t *testing.T, srv *Server) map[string]map[string]any {
+	t.Helper()
+	out := rpc(t, srv, "tools/list", "{}")
+	res, _ := out["result"].(map[string]any)
+	tools := map[string]map[string]any{}
+	for _, raw := range res["tools"].([]any) {
+		tool := raw.(map[string]any)
+		tools[tool["name"].(string)] = tool
+	}
+	return tools
+}
+
+func TestToolAnnotations(t *testing.T) {
+	srv := newTestServer(t, t.TempDir())
+	tools := listedTools(t, srv)
+
+	cases := []struct {
+		tool                                      string
+		readOnly, destructive, idempotent, openWd bool
+	}{
+		{"file_read", true, false, true, false},
+		{"ast_query", true, false, true, false},
+		{"edit_apply", false, true, false, false},
+	}
+	for _, c := range cases {
+		t.Run(c.tool, func(t *testing.T) {
+			tool, ok := tools[c.tool]
+			if !ok {
+				t.Fatalf("tool %s not listed", c.tool)
+			}
+			ann, _ := tool["annotations"].(map[string]any)
+			want := map[string]bool{
+				"readOnlyHint":    c.readOnly,
+				"destructiveHint": c.destructive,
+				"idempotentHint":  c.idempotent,
+				"openWorldHint":   c.openWd,
+			}
+			for k, v := range want {
+				got, ok := ann[k].(bool)
+				if !ok || got != v {
+					t.Errorf("%s = %v (present=%v), want %v", k, ann[k], ok, v)
+				}
+			}
+		})
+	}
+}
+
+func TestToolEnums(t *testing.T) {
+	srv := newTestServer(t, t.TempDir())
+	tools := listedTools(t, srv)
+
+	cases := []struct {
+		tool, param string
+		want        []string
+	}{
+		{"edit_apply", "operation", []string{"replace", "insert_before", "insert_after", "delete"}},
+		{"edit_apply", "response", []string{"count", "diff", "none"}},
+		{"file_read", "mode", []string{"full", "skeleton", "symbols_only"}},
+		{"file_read", "symbol_kind", symbolKinds()},
+		{"ast_query", "format", []string{"compact", "verbose", "location"}},
+	}
+	for _, c := range cases {
+		t.Run(c.tool+"."+c.param, func(t *testing.T) {
+			schema, _ := tools[c.tool]["inputSchema"].(map[string]any)
+			props, _ := schema["properties"].(map[string]any)
+			prop, _ := props[c.param].(map[string]any)
+			raw, _ := prop["enum"].([]any)
+			var got []string
+			for _, v := range raw {
+				got = append(got, v.(string))
+			}
+			if strings.Join(got, ",") != strings.Join(c.want, ",") {
+				t.Errorf("enum = %v, want %v", got, c.want)
+			}
+		})
+	}
+}
+
+func TestToolPanicRecovered(t *testing.T) {
+	srv := newTestServer(t, t.TempDir())
+	srv.mcp.AddTool(mcp.NewTool("boom"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		panic("kaboom")
+	})
+
+	out := rpc(t, srv, "tools/call", `{"name":"boom","arguments":{}}`)
+	if out["error"] == nil {
+		t.Fatalf("expected JSON-RPC error for panicking tool, got %v", out)
+	}
+	if !strings.Contains(fmt.Sprint(out["error"]), "panic recovered") {
+		t.Errorf("error should mention recovered panic: %v", out["error"])
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		t.Errorf("Shutdown after panic = %v, want nil (inflight must be released)", err)
+	}
+}
+
+func TestHelpResourcesOnlyForRegisteredTools(t *testing.T) {
+	srv := newTestServer(t, t.TempDir()) // LSP disabled: no lsp_query tool
+	out := rpc(t, srv, "resources/list", "{}")
+	res, _ := out["result"].(map[string]any)
+	var uris []string
+	for _, r := range res["resources"].([]any) {
+		uris = append(uris, r.(map[string]any)["uri"].(string))
+	}
+	joined := strings.Join(uris, " ")
+	if strings.Contains(joined, "help/lsp_query") {
+		t.Errorf("help resource for unregistered lsp_query listed: %v", uris)
+	}
+	if !strings.Contains(joined, "help/file_read") {
+		t.Errorf("help resource for file_read missing: %v", uris)
+	}
+}
+
+func TestServeStopsOnStdinEOF(t *testing.T) {
+	srv := newTestServer(t, t.TempDir())
+	var out bytes.Buffer
+	done := make(chan error, 1)
+	go func() { done <- srv.serve(context.Background(), strings.NewReader(""), &out) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("serve on EOF = %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not return on stdin EOF")
+	}
+}
+
+func TestServeStopsOnContextCancel(t *testing.T) {
+	srv := newTestServer(t, t.TempDir())
+	pr, pw := io.Pipe()
+	defer pw.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- srv.serve(ctx, pr, io.Discard) }()
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("serve on cancel = %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("serve did not return on context cancel")
+	}
+}
+
+func TestShutdownHonoursDeadlineWithInflightCall(t *testing.T) {
+	srv := newTestServer(t, t.TempDir())
+	srv.inflight.Add(1)
+	defer srv.inflight.Done()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	err := srv.Shutdown(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("Shutdown = %v, want deadline exceeded", err)
+	}
+}
+
+func TestShutdownDrainsInflightCall(t *testing.T) {
+	srv := newTestServer(t, t.TempDir())
+	srv.inflight.Add(1)
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		srv.inflight.Done()
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil {
+		t.Errorf("Shutdown = %v, want nil after drain", err)
 	}
 }

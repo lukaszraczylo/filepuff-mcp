@@ -3,10 +3,12 @@ package server
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"os"
-	"os/signal"
-	"syscall"
+	"sync"
 	"time"
 
 	"github.com/lukaszraczylo/mcp-filepuff/internal/config"
@@ -28,6 +30,13 @@ const MaxConcurrentQueries = 5
 // ServerShutdownTimeout is the timeout for graceful server shutdown.
 const ServerShutdownTimeout = 10 * time.Second
 
+const helpResourceURIPrefix = "filepuff://help/"
+
+// symbolKinds lists the kinds symbol_kind accepts.
+func symbolKinds() []string {
+	return []string{"function", "method", "struct", "class", "interface", "type", "enum", "trait", "constant", "module"}
+}
+
 // PreviewLineMaxLength is the maximum length for preview lines before truncation.
 const PreviewLineMaxLength = 100
 
@@ -44,6 +53,7 @@ type Server struct {
 	readSem      chan struct{}   // Semaphore for limiting concurrent file reads
 	querySem     chan struct{}   // Semaphore for limiting concurrent AST queries
 	sessionPrefs sessionPrefsPtr // Atomic pointer; populated by OnAfterInitialize hook
+	inflight     sync.WaitGroup  // Tool calls currently executing
 }
 
 // New creates a new MCP server instance.
@@ -72,9 +82,7 @@ func New(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 		s.lspManager.SetTimeout(cfg.LSPTimeout)
 	}
 
-	// Build OnAfterInitialize hook that parses client capability prefs.
-	// Signature (from mcp-go v0.48.0 hooks.go):
-	//   func(ctx context.Context, id any, message *mcp.InitializeRequest, result *mcp.InitializeResult)
+	// OnAfterInitialize parses client capability prefs.
 	hooks := &server.Hooks{}
 	hooks.AddAfterInitialize(func(_ context.Context, _ any, msg *mcp.InitializeRequest, _ *mcp.InitializeResult) {
 		if msg == nil {
@@ -91,6 +99,9 @@ func New(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 		"2.0.0",
 		server.WithLogging(),
 		server.WithHooks(hooks),
+		server.WithRecovery(),
+		server.WithResourceRecovery(),
+		server.WithToolHandlerMiddleware(s.trackInflight),
 	)
 	s.mcp = mcpServer
 
@@ -99,6 +110,8 @@ func New(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 
 	// Register help resources (filepuff://help/<tool>)
 	s.registerResources()
+	s.pruneHelpResources()
+	s.pruneHelpResources()
 
 	// Register filepuff://read/{+path} resource template for large-file access.
 	s.registerReadResource()
@@ -114,7 +127,7 @@ func (s *Server) registerTools() {
 			mcp.NewTool("file_search",
 				mcp.WithDescription("Search for text patterns in files using ripgrep. Supports regex patterns, file type filtering, and context lines. "+
 					"See resource filepuff://help/file_search for flags and examples."),
-				mcp.WithReadOnlyHintAnnotation(true),
+				readOnlyAnnotations(),
 				mcp.WithString("pattern",
 					mcp.Required(),
 					mcp.Description("The search pattern (regex by default)"),
@@ -161,7 +174,7 @@ func (s *Server) registerTools() {
 		mcp.NewTool("file_read",
 			mcp.WithDescription("Read a file's contents with optional line range and AST symbol summary. "+
 				"See resource filepuff://help/file_read for flags and examples."),
-			mcp.WithReadOnlyHintAnnotation(true),
+			readOnlyAnnotations(),
 			mcp.WithString("path",
 				mcp.Description("Path to the file to read (required unless paths is provided)"),
 			),
@@ -176,6 +189,7 @@ func (s *Server) registerTools() {
 				mcp.Description("Read only the named symbol (function, struct, class, etc.) instead of the whole file. Resolves line range via AST — eliminates an ast_query round-trip."),
 			),
 			mcp.WithString("symbol_kind",
+				mcp.Enum(symbolKinds()...),
 				mcp.Description("Disambiguate symbol_name by kind when multiple symbols share the same name. Accepted values: function, method, struct, class, interface, type, enum, trait, constant, module."),
 			),
 			mcp.WithNumber("line_start",
@@ -191,6 +205,7 @@ func (s *Server) registerTools() {
 				mcp.Description("Return only symbol summary without file content (token-efficient mode). Requires include_ast=true. Alias: mode='symbols_only'."),
 			),
 			mcp.WithString("mode",
+				mcp.Enum("full", "skeleton", "symbols_only"),
 				mcp.Description("Output mode: 'full' (default, full file), 'skeleton' (signatures + { ... } stubs, bodies elided), 'symbols_only' (symbol list only, alias for symbols_only=true)."),
 			),
 			mcp.WithArray("strip",
@@ -229,7 +244,7 @@ func (s *Server) registerTools() {
 				"Matching is keyword/kind-based, not fully structural: argument and return-type constraints in the pattern are not enforced — use name_exact/name_matches/kind_in to filter precisely. "+
 				"Hidden dirs and dependency dirs (node_modules, vendor, bower_components) are skipped unless targeted explicitly via paths. "+
 				"See resource filepuff://help/ast_query for flags and examples."),
-			mcp.WithReadOnlyHintAnnotation(true),
+			readOnlyAnnotations(),
 			mcp.WithString("pattern",
 				mcp.Required(),
 				mcp.Description("Code pattern with placeholders: $NAME (single), $$$ARGS (multiple), $_ (wildcard). Examples: 'func $NAME($$$ARGS) error', 'class $NAME { $$$BODY }'"),
@@ -256,6 +271,7 @@ func (s *Server) registerTools() {
 				mcp.Description("Maximum number of results to return (default: 50, page size for pagination)"),
 			),
 			mcp.WithString("format",
+				mcp.Enum("compact", "verbose", "location"),
 				mcp.Description("Output format: \"compact\" (default, one line per match), \"verbose\" (full code+captures), \"location\" (file:line only)"),
 			),
 			mcp.WithString("cursor",
@@ -275,9 +291,10 @@ func (s *Server) registerTools() {
 				mcp.WithDescription("Query LSP for symbol info, definition, or references at a file position. "+
 					"Give the position as line+column, or pass symbol_name to resolve it via AST (no line/column needed). "+
 					"See resource filepuff://help/lsp_query for flags and examples."),
-				mcp.WithReadOnlyHintAnnotation(true),
+				readOnlyAnnotations(),
 				mcp.WithString("action",
 					mcp.Required(),
+					mcp.Enum("hover", "definition", "references"),
 					mcp.Description("LSP operation: hover | definition | references"),
 				),
 				mcp.WithString("file",
@@ -288,6 +305,7 @@ func (s *Server) registerTools() {
 					mcp.Description("Resolve the position from a named symbol (function, struct, class, etc.) instead of line+column. Errors if the name is ambiguous or not found."),
 				),
 				mcp.WithString("symbol_kind",
+					mcp.Enum(symbolKinds()...),
 					mcp.Description("Disambiguate symbol_name by kind when multiple symbols share the name. Accepted: function, method, struct, class, interface, type, enum, trait, constant, module."),
 				),
 				mcp.WithNumber("line",
@@ -313,6 +331,10 @@ func (s *Server) registerTools() {
 	// Register edit tools
 	s.mcp.AddTool(
 		mcp.NewTool("edit_apply",
+			mcp.WithReadOnlyHintAnnotation(false),
+			mcp.WithDestructiveHintAnnotation(true),
+			mcp.WithIdempotentHintAnnotation(false),
+			mcp.WithOpenWorldHintAnnotation(false),
 			mcp.WithDescription("Apply an edit to a file. Uses AST-aware editing for code files (Go, TypeScript, JavaScript, Python, C, C++, Rust) with syntax validation, and text-based editing for other files (Markdown, JSON, YAML, config files, etc.). "+
 				"See resource filepuff://help/edit_apply for flags and examples."),
 			mcp.WithString("file",
@@ -321,6 +343,7 @@ func (s *Server) registerTools() {
 			),
 			mcp.WithString("operation",
 				mcp.Required(),
+				mcp.Enum("replace", "insert_before", "insert_after", "delete"),
 				mcp.Description("Edit operation: replace, insert_before, insert_after, delete"),
 			),
 			mcp.WithString("new_content",
@@ -351,6 +374,7 @@ func (s *Server) registerTools() {
 				mcp.Description("Regex pattern to match (text mode). Must be unique or use selector_index."),
 			),
 			mcp.WithString("response",
+				mcp.Enum("count", "diff", "none"),
 				mcp.Description("Response format: \"count\" (default, \"+3 -1\" line counts), \"diff\" (full unified diff), \"none\" (empty). Default: count."),
 			),
 			mcp.WithBoolean("compact_response",
@@ -361,76 +385,94 @@ func (s *Server) registerTools() {
 	)
 }
 
-// Run starts the MCP server and blocks until shutdown.
+// Run serves MCP over stdin/stdout until stdin closes or ctx is cancelled, then shuts down.
 func (s *Server) Run(ctx context.Context) error {
-	// Set up signal handling for graceful shutdown
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-	defer signal.Stop(sigChan)
-
-	// Channel to communicate server errors
-	errChan := make(chan error, 1)
-
-	// Start server in goroutine
-	go func() {
-		s.logger.Info("starting MCP server",
-			"workspace", s.cfg.WorkspaceRoot,
-			"lsp_enabled", s.cfg.EnableLSP,
-		)
-		errChan <- server.ServeStdio(s.mcp)
-	}()
-
-	// Wait for either signal or server error
-	select {
-	case sig := <-sigChan:
-		s.logger.Info("received shutdown signal", "signal", sig)
-
-		// Create timeout context for shutdown
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), ServerShutdownTimeout)
-		defer shutdownCancel()
-
-		// Call graceful shutdown
-		if err := s.Shutdown(shutdownCtx); err != nil {
-			s.logger.Error("error during shutdown", "error", err)
-			return err
-		}
-
-		s.logger.Info("server shutdown complete")
-		return nil
-
-	case err := <-errChan:
-		// Server stopped on its own
-		return err
-
-	case <-ctx.Done():
-		// Context cancelled externally
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), ServerShutdownTimeout)
-		defer shutdownCancel()
-
-		if err := s.Shutdown(shutdownCtx); err != nil {
-			s.logger.Error("error during shutdown", "error", err)
-		}
-
-		return ctx.Err()
-	}
+	return s.serve(ctx, os.Stdin, os.Stdout)
 }
 
-// Shutdown gracefully shuts down the server.
+func (s *Server) serve(ctx context.Context, in io.Reader, out io.Writer) error {
+	s.logger.Info("starting MCP server",
+		"workspace", s.cfg.WorkspaceRoot,
+		"lsp_enabled", s.cfg.EnableLSP,
+	)
+
+	listenErr := server.NewStdioServer(s.mcp).Listen(ctx, in, out)
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), ServerShutdownTimeout)
+	defer cancel()
+	shutdownErr := s.Shutdown(shutdownCtx)
+	if shutdownErr != nil {
+		s.logger.Error("error during shutdown", "error", shutdownErr)
+	} else {
+		s.logger.Info("server shutdown complete")
+	}
+
+	if errors.Is(listenErr, context.Canceled) {
+		listenErr = nil
+	}
+	return errors.Join(listenErr, shutdownErr)
+}
+
+// Shutdown waits for in-flight tool calls until ctx expires, then releases LSP and parser resources.
 func (s *Server) Shutdown(ctx context.Context) error {
 	s.logger.Info("shutting down MCP server")
 
-	// Close LSP manager
-	if s.lspManager != nil {
-		_ = s.lspManager.Close()
+	var drainErr error
+	drained := make(chan struct{})
+	go func() {
+		s.inflight.Wait()
+		close(drained)
+	}()
+	select {
+	case <-drained:
+	case <-ctx.Done():
+		drainErr = fmt.Errorf("in-flight tool calls not drained: %w", ctx.Err())
 	}
 
-	// Close parser registry
-	if s.parser != nil {
+	if s.lspManager != nil {
+		_ = s.lspManager.Close() // Close always returns nil and is idempotent
+	}
+
+	if s.parser != nil && drainErr == nil {
 		s.parser.Close()
 	}
 
-	return nil
+	return drainErr
+}
+
+// trackInflight counts running tool calls so Shutdown can drain them.
+func (s *Server) trackInflight(next server.ToolHandlerFunc) server.ToolHandlerFunc {
+	return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		s.inflight.Add(1)
+		defer s.inflight.Done()
+		return next(ctx, req)
+	}
+}
+
+// pruneHelpResources drops help resources of tools that are not registered.
+func (s *Server) pruneHelpResources() {
+	registered := s.mcp.ListTools()
+	var stale []string
+	for name := range helpResources {
+		if _, ok := registered[name]; !ok {
+			stale = append(stale, helpResourceURIPrefix+name)
+		}
+	}
+	if len(stale) > 0 {
+		s.mcp.DeleteResources(stale...)
+	}
+}
+
+// readOnlyAnnotations marks a tool as a pure local read.
+func readOnlyAnnotations() mcp.ToolOption {
+	return func(t *mcp.Tool) {
+		for _, opt := range []mcp.ToolOption{
+			mcp.WithReadOnlyHintAnnotation(true),
+			mcp.WithDestructiveHintAnnotation(false),
+			mcp.WithIdempotentHintAnnotation(true),
+			mcp.WithOpenWorldHintAnnotation(false),
+		} {
+			opt(t)
+		}
+	}
 }
