@@ -1,0 +1,10 @@
+base: fix/codebase-audit
+gates:
+  - "go build ./..."
+  - "go vet ./..."
+  - "go test -race -count=1 ./..."
+  - "golangci-lint run --allow-parallel-runners ./..."
+generated:
+  - path: go.sum
+    regenerate: "go mod tidy"
+gate_timeout: 20m
