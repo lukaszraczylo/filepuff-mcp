@@ -1,7 +1,9 @@
-FROM alpine:3.21
+FROM debian:bookworm-slim
 
-RUN apk add --no-cache ca-certificates tzdata git ripgrep \
-    && adduser -D -u 10001 filepuff \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates tzdata git ripgrep \
+    && apt-get clean \
+    && useradd --uid 10001 --no-create-home --shell /usr/sbin/nologin filepuff \
     && mkdir -p /workspace \
     && chown filepuff:filepuff /workspace
 
