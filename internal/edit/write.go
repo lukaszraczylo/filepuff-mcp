@@ -30,7 +30,18 @@ type fileLock struct {
 	mu   sync.Mutex
 }
 
-// lockFile serialises edits per resolved path and returns the unlock function.
+// lockKey names the file by device and inode when it exists, so case variants and
+// hard links share one lock. A file that does not exist yet falls back to its path.
+func lockKey(target string) string {
+	if info, err := os.Stat(target); err == nil {
+		if id, ok := fileIdentity(info); ok {
+			return id
+		}
+	}
+	return target
+}
+
+// lockFile serialises edits per file key and returns the unlock function.
 func (e *Engine) lockFile(key string) func() {
 	e.locksMu.Lock()
 	fl := e.locks[key]
@@ -82,17 +93,42 @@ func resolveTarget(p string) (string, error) {
 }
 
 // isProtectedPath reports whether writes to p are denied: anything under a .git
-// directory, and the workspace config file.
+// directory, and the workspace config file. Names compare case-insensitively
+// because the filesystem may fold case, and existing files are matched by identity.
 func isProtectedPath(p string) bool {
-	if filepath.Base(p) == configFileName {
+	if strings.EqualFold(filepath.Base(p), configFileName) {
 		return true
 	}
 	for _, part := range strings.Split(filepath.ToSlash(filepath.Clean(p)), "/") {
-		if part == gitDirName {
+		if strings.EqualFold(part, gitDirName) {
 			return true
 		}
 	}
-	return false
+	return protectedOnDisk(p)
+}
+
+// protectedOnDisk reports whether p, or an existing ancestor of p, is the same
+// file as a sibling .git entry, or p is the same file as a sibling config file.
+// It catches aliases that differ from the real name only by case or encoding.
+func protectedOnDisk(p string) bool {
+	cur := filepath.Clean(p)
+	for first := true; ; first = false {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return false
+		}
+		if info, err := os.Stat(cur); err == nil {
+			if sameAsSibling(info, parent, gitDirName) || (first && sameAsSibling(info, parent, configFileName)) {
+				return true
+			}
+		}
+		cur = parent
+	}
+}
+
+func sameAsSibling(info os.FileInfo, dir, name string) bool {
+	sib, err := os.Stat(filepath.Join(dir, name))
+	return err == nil && os.SameFile(info, sib)
 }
 
 func contentEtag(content []byte) string {
@@ -194,8 +230,14 @@ func (e *Engine) writeAtomic(file, target string, content []byte, before os.File
 			WithRemediation("Re-read the file and retry the edit")
 	}
 
+	if linkCount(now) > 1 {
+		return writeInPlace(target, content, before)
+	}
 	tmp, err := os.CreateTemp(filepath.Dir(target), ".filepuff-*.tmp")
 	if err != nil {
+		if stderrors.Is(err, fs.ErrPermission) || stderrors.Is(err, syscall.EROFS) {
+			return writeInPlace(target, content, before)
+		}
 		return describeWriteError(err)
 	}
 	tmpName := tmp.Name()
@@ -228,6 +270,32 @@ func (e *Engine) writeAtomic(file, target string, content []byte, before os.File
 	}
 	if err := os.Rename(tmpName, target); err != nil {
 		cleanup()
+		return describeWriteError(err)
+	}
+	return nil
+}
+
+// writeInPlace truncates and rewrites target. It keeps hard links and works where
+// the directory is read-only but the file is writable.
+func writeInPlace(target string, content []byte, before os.FileInfo) error {
+	if again, err := os.Stat(target); err != nil || !os.SameFile(before, again) ||
+		again.Size() != before.Size() || !again.ModTime().Equal(before.ModTime()) {
+		return errors.New(errors.ErrEditFailed, "file changed on disk since it was read").
+			WithRemediation("Re-read the file and retry the edit")
+	}
+	f, err := os.OpenFile(target, os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		return describeWriteError(err)
+	}
+	if _, err := f.Write(content); err != nil {
+		_ = f.Close() // write error is the one reported
+		return describeWriteError(err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close() // sync error is the one reported
+		return describeWriteError(err)
+	}
+	if err := f.Close(); err != nil {
 		return describeWriteError(err)
 	}
 	return nil

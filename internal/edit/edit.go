@@ -117,7 +117,7 @@ func (e *Engine) Preview(ctx context.Context, edit *ASTEdit) (*EditResult, error
 }
 
 // Apply performs an edit and writes the result to disk.
-// The lock key is the symlink-resolved absolute path, so aliases share one lock.
+// Locks are taken on the resolved path and on the file identity, always in that order.
 func (e *Engine) Apply(ctx context.Context, edit *ASTEdit) (*EditResult, error) {
 	target, err := resolveTarget(edit.File)
 	if err != nil {
@@ -125,6 +125,11 @@ func (e *Engine) Apply(ctx context.Context, edit *ASTEdit) (*EditResult, error) 
 	}
 	if target != "" {
 		defer e.lockFile(target)()
+		// The inode key joins aliases and hard links. The path key stays because the
+		// atomic rename gives the file a new inode.
+		if id := lockKey(target); id != target {
+			defer e.lockFile(id)()
+		}
 	}
 	return e.performEdit(ctx, edit, true)
 }
