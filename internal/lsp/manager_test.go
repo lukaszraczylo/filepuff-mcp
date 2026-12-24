@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -124,17 +125,17 @@ func TestManagerTimeout(t *testing.T) {
 	t.Cleanup(func() { _ = manager.Close() })
 
 	// Verify timeout is set
-	if manager.timeout == 0 {
+	if manager.requestTimeout() == 0 {
 		t.Error("manager timeout should not be zero")
 	}
 
 	// Verify default timeout is reasonable
-	if manager.timeout != 10*time.Second {
-		t.Errorf("expected default timeout of 10s, got %v", manager.timeout)
+	if manager.requestTimeout() != 10*time.Second {
+		t.Errorf("expected default timeout of 10s, got %v", manager.requestTimeout())
 	}
 
 	// Test that manager can handle short timeouts
-	manager.timeout = 1 * time.Millisecond
+	manager.SetTimeout(1 * time.Millisecond)
 
 	// Create a context that will timeout
 	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Millisecond)
@@ -359,5 +360,32 @@ func TestManagerWorkspaceRoot(t *testing.T) {
 
 	if manager.workspaceRoot != tmpDir {
 		t.Errorf("expected workspace root %s, got %s", tmpDir, manager.workspaceRoot)
+	}
+}
+
+func TestSetTimeoutConcurrentWithReaders(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	m := NewManager(t.TempDir(), logger)
+	t.Cleanup(func() { _ = m.Close() })
+
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			m.SetTimeout(time.Duration(i+1) * time.Second)
+		}()
+		go func() {
+			defer wg.Done()
+			_ = m.requestTimeout()
+		}()
+	}
+	wg.Wait()
+	if got := m.requestTimeout(); got < time.Second || got > 8*time.Second {
+		t.Errorf("timeout = %v, want one of the values set", got)
+	}
+	m.SetTimeout(0)
+	if got := m.requestTimeout(); got < time.Second {
+		t.Errorf("non-positive SetTimeout must keep the value, got %v", got)
 	}
 }

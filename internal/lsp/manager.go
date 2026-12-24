@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	json "github.com/goccy/go-json"
@@ -42,7 +43,7 @@ type Manager struct {
 	logger        *slog.Logger
 	stopReaper    chan struct{}
 	workspaceRoot string
-	timeout       time.Duration
+	timeout       atomic.Int64 // nanoseconds
 	idleTimeout   time.Duration
 	mu            sync.RWMutex
 	closeOnce     sync.Once
@@ -126,9 +127,12 @@ func (m *Manager) SetTimeout(d time.Duration) {
 	if d <= 0 {
 		return
 	}
-	m.mu.Lock()
-	m.timeout = d
-	m.mu.Unlock()
+	m.timeout.Store(int64(d))
+}
+
+// requestTimeout returns the per-request LSP timeout.
+func (m *Manager) requestTimeout() time.Duration {
+	return time.Duration(m.timeout.Load())
 }
 
 // NewManager creates a new LSP manager.
@@ -136,12 +140,13 @@ func NewManager(workspaceRoot string, logger *slog.Logger) *Manager {
 	m := &Manager{
 		servers:       make(map[protocol.Language]*ManagedServer),
 		initLocks:     make(map[protocol.Language]*sync.Mutex),
-		timeout:       DefaultLSPTimeout,
 		idleTimeout:   DefaultIdleTimeout,
 		workspaceRoot: workspaceRoot,
 		logger:        logger,
 		stopReaper:    make(chan struct{}),
 	}
+
+	m.timeout.Store(int64(DefaultLSPTimeout))
 
 	// Start idle reaper
 	go m.reapIdleServers()
@@ -304,7 +309,7 @@ func (m *Manager) startServer(ctx context.Context, lang protocol.Language) (*Man
 // initializeServer performs the LSP initialization handshake.
 func (m *Manager) initializeServer(ctx context.Context, srv *ManagedServer) error {
 	// Create context with timeout
-	ctx, cancel := context.WithTimeout(ctx, m.timeout)
+	ctx, cancel := context.WithTimeout(ctx, m.requestTimeout())
 	defer cancel()
 
 	// Build root URI
@@ -388,7 +393,7 @@ func (m *Manager) Hover(ctx context.Context, file string, line, col int) (*Hover
 	}
 	defer release()
 
-	ctx, cancel := context.WithTimeout(ctx, m.timeout)
+	ctx, cancel := context.WithTimeout(ctx, m.requestTimeout())
 	defer cancel()
 
 	resp, err := srv.client.Call(ctx, "textDocument/hover", HoverParams{TextDocumentPositionParams: positionParams(file, line, col)})
@@ -415,7 +420,7 @@ func (m *Manager) Definition(ctx context.Context, file string, line, col int) ([
 	}
 	defer release()
 
-	ctx, cancel := context.WithTimeout(ctx, m.timeout)
+	ctx, cancel := context.WithTimeout(ctx, m.requestTimeout())
 	defer cancel()
 
 	resp, err := srv.client.Call(ctx, "textDocument/definition", DefinitionParams{TextDocumentPositionParams: positionParams(file, line, col)})
@@ -485,7 +490,7 @@ func (m *Manager) References(ctx context.Context, file string, line, col int, in
 	}
 	defer release()
 
-	ctx, cancel := context.WithTimeout(ctx, m.timeout)
+	ctx, cancel := context.WithTimeout(ctx, m.requestTimeout())
 	defer cancel()
 
 	params := ReferenceParams{
@@ -516,7 +521,7 @@ func (m *Manager) Rename(ctx context.Context, file string, line, col int, newNam
 	}
 	defer release()
 
-	ctx, cancel := context.WithTimeout(ctx, m.timeout)
+	ctx, cancel := context.WithTimeout(ctx, m.requestTimeout())
 	defer cancel()
 
 	resp, err := srv.client.Call(ctx, "textDocument/rename", RenameParams{
@@ -561,7 +566,7 @@ func (m *Manager) Diagnostics(ctx context.Context, file string) (diags []Diagnos
 		}
 	}
 
-	wait := min(m.timeout, DiagnosticsWait)
+	wait := min(m.requestTimeout(), DiagnosticsWait)
 	waitCtx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
 	items, ok := srv.client.WaitDiagnostics(waitCtx, uri, before)
