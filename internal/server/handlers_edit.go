@@ -75,7 +75,7 @@ func (s *Server) handleEdit(ctx context.Context, request mcp.CallToolRequest) (*
 
 	result, err := s.editor.Apply(ctx, astEdit)
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("edit failed: %s", errors.SanitizeError(err))), nil
+		return mcp.NewToolResultError(errors.NewEditFailed(err).Error()), nil
 	}
 
 	if !result.Success {

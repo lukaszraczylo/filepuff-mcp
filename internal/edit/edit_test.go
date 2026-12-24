@@ -2,12 +2,14 @@ package edit
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/lukaszraczylo/mcp-filepuff/internal/parser"
+	"github.com/lukaszraczylo/mcp-filepuff/pkg/errors"
 	"github.com/sergi/go-diff/diffmatchpatch"
 	sitter "github.com/smacker/go-tree-sitter"
 )
@@ -1950,5 +1952,24 @@ func TestSortBySpecificityPrefersDeclarationOverLeafIdentifier(t *testing.T) {
 	first := sortBySpecificity(atLine3)[0].Type()
 	if first == "type_identifier" || first == "source_file" {
 		t.Errorf("first node = %s, want a declaration kind", first)
+	}
+}
+
+func TestFailResultCodes(t *testing.T) {
+	tests := []struct {
+		name     string
+		err      error
+		wantCode string
+	}{
+		{name: "plain error gets the generic edit code", err: fmt.Errorf("disk on fire"), wantCode: "[1301] edit failed: disk on fire"},
+		{name: "structured error keeps its code", err: errors.NewInvalidEditError("bad"), wantCode: "[1302]"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := failResult(tt.err)
+			if got.Success || !strings.HasPrefix(got.Error, tt.wantCode) {
+				t.Fatalf("failResult(%v).Error = %q, want prefix %q", tt.err, got.Error, tt.wantCode)
+			}
+		})
 	}
 }

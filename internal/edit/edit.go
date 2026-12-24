@@ -130,6 +130,10 @@ func NewEngineWithValidator(registry *parser.Registry, pathAllowed func(string) 
 }
 
 func failResult(err error) *EditResult {
+	var se *errors.StructuredError
+	if !stderrors.As(err, &se) {
+		err = errors.NewEditFailed(err)
+	}
 	return &EditResult{Success: false, Error: err.Error()}
 }
 
