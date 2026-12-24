@@ -539,7 +539,7 @@ func (s *Server) readFilePreview(file string, line, contextLines int) string {
 
 	var preview strings.Builder
 	for i := startLine - 1; i < endLine && i < len(lines); i++ {
-		lineText := lines[i]
+		lineText := strings.TrimSuffix(lines[i], "\r")
 		if len(lineText) > PreviewLineMaxLength {
 			cut := PreviewLineMaxLength
 			for cut > 0 && !utf8.RuneStart(lineText[cut]) {

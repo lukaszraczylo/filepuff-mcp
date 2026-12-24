@@ -461,3 +461,16 @@ func TestLSPQueryWithGopls(t *testing.T) {
 		}
 	})
 }
+
+func TestReadFilePreviewStripsCarriageReturn(t *testing.T) {
+	tmp := t.TempDir()
+	srv := newTestServer(t, tmp)
+	f := writeFile(t, tmp, "crlf.go", "package a\r\nfunc B() {}\r\n")
+	out := srv.readFilePreview(f, 2, 1)
+	if strings.Contains(out, "\r") {
+		t.Errorf("preview keeps carriage return: %q", out)
+	}
+	if !strings.Contains(out, "func B() {}") {
+		t.Errorf("preview lost line text: %q", out)
+	}
+}
