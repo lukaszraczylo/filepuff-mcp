@@ -798,15 +798,77 @@ func TestToolAnnotations(t *testing.T) {
 	}
 }
 
-func TestToolEnums(t *testing.T) {
+func newLSPSchemaServer(t *testing.T) *Server {
+	t.Helper()
+	cfg := &config.Config{
+		WorkspaceRoot: t.TempDir(),
+		EnableLSP:     true,
+		MaxFileSize:   10 * 1024 * 1024,
+		MaxParseSize:  10 * 1024 * 1024,
+	}
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	srv, err := New(cfg, logger)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+	return srv
+}
+
+func TestToolParams(t *testing.T) {
+	srv := newLSPSchemaServer(t)
+	tools := listedTools(t, srv)
+
+	cases := []struct {
+		tool, param string
+		typ         string
+	}{
+		{"edit_apply", "expected_hash", "string"},
+		{"ast_query", "in_file", "string"},
+		{"ast_query", "not_in_file", "string"},
+		{"ast_query", "max_results", "number"},
+		{"lsp_query", "new_name", "string"},
+		{"file_search", "globs", "array"},
+	}
+	for _, c := range cases {
+		t.Run(c.tool+"."+c.param, func(t *testing.T) {
+			tool, ok := tools[c.tool]
+			if !ok {
+				t.Skipf("tool %s not registered", c.tool)
+			}
+			schema, _ := tool["inputSchema"].(map[string]any)
+			props, _ := schema["properties"].(map[string]any)
+			prop, ok := props[c.param].(map[string]any)
+			if !ok {
+				t.Fatalf("param %s missing from schema", c.param)
+			}
+			if prop["type"] != c.typ {
+				t.Errorf("type = %v, want %s", prop["type"], c.typ)
+			}
+		})
+	}
+}
+
+func TestASTMaxResultsRange(t *testing.T) {
 	srv := newTestServer(t, t.TempDir())
+	schema, _ := listedTools(t, srv)["ast_query"]["inputSchema"].(map[string]any)
+	props, _ := schema["properties"].(map[string]any)
+	prop, _ := props["max_results"].(map[string]any)
+	if prop["minimum"] != float64(1) || prop["maximum"] != float64(1000) {
+		t.Errorf("max_results range = [%v, %v], want [1, 1000]", prop["minimum"], prop["maximum"])
+	}
+}
+
+func TestToolEnums(t *testing.T) {
+	srv := newLSPSchemaServer(t)
 	tools := listedTools(t, srv)
 
 	cases := []struct {
 		tool, param string
 		want        []string
 	}{
-		{"edit_apply", "operation", []string{"replace", "insert_before", "insert_after", "delete"}},
+		{"edit_apply", "operation", []string{"replace", "insert_before", "insert_after", "delete", "create"}},
+		{"lsp_query", "action", []string{"hover", "definition", "references", "rename", "diagnostics"}},
 		{"edit_apply", "response", []string{"count", "diff", "none"}},
 		{"file_read", "mode", []string{"full", "skeleton", "symbols_only"}},
 		{"file_read", "symbol_kind", symbolKinds()},
