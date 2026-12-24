@@ -989,3 +989,32 @@ func TestShutdownDrainsInflightCall(t *testing.T) {
 		t.Errorf("Shutdown = %v, want nil after drain", err)
 	}
 }
+
+func TestServerInfoVersion(t *testing.T) {
+	tests := []struct {
+		name string
+		opts []Option
+		want string
+	}{
+		{name: "explicit version", opts: []Option{WithVersion("1.2.3")}, want: "1.2.3"},
+		{name: "no option", opts: nil, want: defaultVersion},
+		{name: "empty version keeps the default", opts: []Option{WithVersion("")}, want: defaultVersion},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.WorkspaceRoot = t.TempDir()
+			srv, err := New(cfg, slog.New(slog.NewTextHandler(io.Discard, nil)), tt.opts...)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			t.Cleanup(func() { _ = srv.Shutdown(context.Background()) })
+			out := rpc(t, srv, "initialize", `{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}`)
+			res, _ := out["result"].(map[string]any)
+			info, _ := res["serverInfo"].(map[string]any)
+			if got := info["version"]; got != tt.want {
+				t.Fatalf("serverInfo.version = %v, want %q", got, tt.want)
+			}
+		})
+	}
+}

@@ -57,8 +57,31 @@ type Server struct {
 	inflight     sync.WaitGroup  // Tool calls currently executing
 }
 
+// defaultVersion is reported to clients when the caller sets no version.
+const defaultVersion = "dev"
+
+// Option configures a Server.
+type Option func(*options)
+
+type options struct {
+	version string
+}
+
+// WithVersion sets the version the server reports to MCP clients.
+func WithVersion(v string) Option {
+	return func(o *options) {
+		if v != "" {
+			o.version = v
+		}
+	}
+}
+
 // New creates a new MCP server instance.
-func New(cfg *config.Config, logger *slog.Logger) (*Server, error) {
+func New(cfg *config.Config, logger *slog.Logger, opts ...Option) (*Server, error) {
+	o := options{version: defaultVersion}
+	for _, opt := range opts {
+		opt(&o)
+	}
 	parserRegistry := parser.NewRegistryWithSize(cfg.MaxParseSize)
 	s := &Server{
 		cfg:      cfg,
@@ -105,7 +128,7 @@ func New(cfg *config.Config, logger *slog.Logger) (*Server, error) {
 	// Create MCP server
 	mcpServer := server.NewMCPServer(
 		"mcp-filepuff",
-		"2.0.0",
+		o.version,
 		server.WithLogging(),
 		server.WithHooks(hooks),
 		server.WithRecovery(),

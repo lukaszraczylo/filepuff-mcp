@@ -56,7 +56,7 @@ func main() {
 	)
 
 	// Create and run server
-	srv, err := server.New(cfg, logger)
+	srv, err := server.New(cfg, logger, server.WithVersion(version))
 	if err != nil {
 		logger.Error("failed to create server", "error", err)
 		os.Exit(1)
