@@ -74,6 +74,9 @@ func runFakeServer() {
 			write(map[string]any{"jsonrpc": "2.0", "id": 42, "method": "workspace/configuration", "params": map[string]any{"items": []any{map[string]any{}, map[string]any{}}}})
 			write(map[string]any{"jsonrpc": "2.0", "id": "s3", "method": "unknown/thing"})
 			write(map[string]any{"jsonrpc": "2.0", "id": json.RawMessage(env.ID), "result": json.RawMessage(goplsInitResult)})
+			if os.Getenv("FAKE_LSP_STALL") == "1" {
+				time.Sleep(time.Hour) // stop reading stdin so client writes block
+			}
 		case "textDocument/didOpen":
 			publishFake(write, params.TextDocument.URI, params.TextDocument.Text)
 		case "textDocument/didChange":

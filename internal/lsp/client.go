@@ -264,6 +264,12 @@ func (c *Client) Call(ctx context.Context, method string, params interface{}) (*
 
 // Notify sends a notification (no response expected).
 func (c *Client) Notify(method string, params interface{}) error {
+	return c.NotifyCtx(context.Background(), method, params)
+}
+
+// NotifyCtx sends a notification. When ctx ends before the server accepts the
+// write, the client is closed and ctx's error is returned.
+func (c *Client) NotifyCtx(ctx context.Context, method string, params interface{}) error {
 	c.runningMu.RLock()
 	if !c.running {
 		c.runningMu.RUnlock()
@@ -281,7 +287,7 @@ func (c *Client) Notify(method string, params interface{}) error {
 		Params:  params,
 	}
 
-	return c.send(notif)
+	return c.sendCtx(ctx, notif)
 }
 
 // Notifications returns a channel for receiving server notifications.
@@ -330,6 +336,12 @@ func (c *Client) Done() <-chan struct{} {
 
 // send writes one JSON-RPC message to the server as a single write.
 func (c *Client) send(msg interface{}) error {
+	return c.sendCtx(context.Background(), msg)
+}
+
+// sendCtx is send bounded by ctx. A server that stops reading stdin blocks the
+// write forever, so an abandoned write closes the client to unblock it.
+func (c *Client) sendCtx(ctx context.Context, msg interface{}) error {
 	data, err := json.Marshal(msg)
 	if err != nil {
 		return fmt.Errorf("failed to marshal message: %w", err)
@@ -339,6 +351,21 @@ func (c *Client) send(msg interface{}) error {
 	frame = append(frame, fmt.Sprintf("Content-Length: %d\r\n\r\n", len(data))...)
 	frame = append(frame, data...)
 
+	if ctx.Done() == nil {
+		return c.writeFrame(frame)
+	}
+	errc := make(chan error, 1)
+	go func() { errc <- c.writeFrame(frame) }()
+	select {
+	case err := <-errc:
+		return err
+	case <-ctx.Done():
+		go func() { _ = c.Close() }()
+		return fmt.Errorf("write abandoned: %w", ctx.Err())
+	}
+}
+
+func (c *Client) writeFrame(frame []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
 	if _, err := c.stdin.Write(frame); err != nil {

@@ -36,7 +36,7 @@ const (
 // Manager manages LSP servers for different languages.
 //
 // Lock ordering: m.mu must always be acquired before srv.mu.
-// Never acquire m.mu while holding srv.mu.
+// Never acquire m.mu while holding srv.mu, and never hold srv.mu across I/O.
 type Manager struct {
 	servers       map[protocol.Language]*ManagedServer
 	initLocks     map[protocol.Language]*sync.Mutex
@@ -59,10 +59,30 @@ type ManagedServer struct {
 	language     protocol.Language
 	capabilities ServerCapabilities
 	mu           sync.Mutex
+	send         ctxLock // orders document notifications; srv.mu is never held across I/O
 	docClock     uint64
 	inflight     int
 	ready        bool
 }
+
+// ctxLock is a mutex whose waiters give up when their context ends. The zero
+// value is ready to use.
+type ctxLock struct {
+	once sync.Once
+	ch   chan struct{}
+}
+
+func (l *ctxLock) lock(ctx context.Context) error {
+	l.once.Do(func() { l.ch = make(chan struct{}, 1) })
+	select {
+	case l.ch <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (l *ctxLock) unlock() { <-l.ch }
 
 // docState is what the server last received for an open document.
 type docState struct {
@@ -583,68 +603,115 @@ func (m *Manager) Diagnostics(ctx context.Context, file string) (diags []Diagnos
 // ensureDocumentOpen makes the server's copy of file match the disk. It sends
 // didOpen for a new document and a full-text didChange when the file changed
 // since the last send. changed reports whether it sent either.
-func (m *Manager) ensureDocumentOpen(_ context.Context, srv *ManagedServer, file string) (changed bool, err error) {
+func (m *Manager) ensureDocumentOpen(ctx context.Context, srv *ManagedServer, file string) (changed bool, err error) {
 	uri := fileToURI(file)
 
-	info, err := os.Stat(file)
+	info, err := statRegular(file)
 	if err != nil {
-		return false, fmt.Errorf("failed to read file: %w", err)
+		return false, err
 	}
-
-	srv.mu.Lock()
-	if st, ok := srv.openDocs[uri]; ok && st.size == info.Size() && st.modTime.Equal(info.ModTime()) {
-		srv.docClock++
-		st.lastUsed = srv.docClock
-		srv.mu.Unlock()
+	if srv.docCurrent(uri, info) {
 		return false, nil
 	}
-	srv.mu.Unlock()
 
 	content, err := os.ReadFile(file)
 	if err != nil {
 		return false, fmt.Errorf("failed to read file: %w", err)
 	}
 
-	// The lock spans check and send so two goroutines cannot interleave
-	// didOpen/didChange for one document.
-	srv.mu.Lock()
-	defer srv.mu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, m.requestTimeout())
+	defer cancel()
+	if err := srv.send.lock(ctx); err != nil {
+		return false, fmt.Errorf("waiting to send document: %w", err)
+	}
+	defer srv.send.unlock()
 
+	// Another caller may have sent this content while this one waited.
+	if srv.docCurrent(uri, info) {
+		return false, nil
+	}
+
+	srv.mu.Lock()
 	srv.docClock++
 	st, open := srv.openDocs[uri]
+	version := 1
 	if open {
-		st.version++
-		err = srv.client.Notify("textDocument/didChange", DidChangeTextDocumentParams{
-			TextDocument:   VersionedTextDocumentIdentifier{URI: uri, Version: st.version},
+		version = st.version + 1
+	}
+	srv.mu.Unlock()
+
+	if open {
+		err = srv.client.NotifyCtx(ctx, "textDocument/didChange", DidChangeTextDocumentParams{
+			TextDocument:   VersionedTextDocumentIdentifier{URI: uri, Version: version},
 			ContentChanges: []TextDocumentContentChangeEvent{{Text: string(content)}},
 		})
 		if err != nil {
 			return false, fmt.Errorf("didChange failed: %w", err)
 		}
 	} else {
-		st = &docState{version: 1}
-		err = srv.client.Notify("textDocument/didOpen", DidOpenTextDocumentParams{
+		err = srv.client.NotifyCtx(ctx, "textDocument/didOpen", DidOpenTextDocumentParams{
 			TextDocument: TextDocumentItem{
 				URI:        uri,
 				LanguageID: languageToLSPID(srv.language),
-				Version:    st.version,
+				Version:    version,
 				Text:       string(content),
 			},
 		})
 		if err != nil {
 			return false, fmt.Errorf("didOpen failed: %w", err)
 		}
+	}
+
+	srv.mu.Lock()
+	if !open {
+		st = &docState{}
 		srv.openDocs[uri] = st
 	}
+	st.version = version
 	st.modTime, st.size, st.lastUsed = info.ModTime(), info.Size(), srv.docClock
+	evicted := srv.evictLRULocked(uri)
+	srv.mu.Unlock()
 
-	srv.evictLRULocked(uri)
+	for _, old := range evicted {
+		_ = srv.client.NotifyCtx(ctx, "textDocument/didClose", DidCloseTextDocumentParams{
+			TextDocument: TextDocumentIdentifier{URI: old},
+		})
+	}
 	return true, nil
 }
 
-// evictLRULocked closes the least recently used documents beyond MaxOpenDocs,
-// never the one named keep. The caller holds srv.mu.
-func (srv *ManagedServer) evictLRULocked(keep string) {
+// statRegular stats file and rejects anything but a regular file, because
+// reading a FIFO or device can block forever.
+func statRegular(file string) (os.FileInfo, error) {
+	info, err := os.Stat(file)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read file: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("failed to read file: %s is not a regular file", file)
+	}
+	return info, nil
+}
+
+// docCurrent reports whether the server already has the file's current
+// content, and marks the document as recently used when it does.
+func (srv *ManagedServer) docCurrent(uri string, info os.FileInfo) bool {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	st, ok := srv.openDocs[uri]
+	if !ok || st.size != info.Size() || !st.modTime.Equal(info.ModTime()) {
+		return false
+	}
+	srv.docClock++
+	st.lastUsed = srv.docClock
+	return true
+}
+
+// evictLRULocked drops the least recently used documents beyond MaxOpenDocs,
+// never the one named keep, and returns their URIs for the caller to close.
+// The caller holds srv.mu.
+func (srv *ManagedServer) evictLRULocked(keep string) []string {
+	var evicted []string
 	for len(srv.openDocs) > MaxOpenDocs {
 		var oldest string
 		var oldestUse uint64
@@ -657,17 +724,16 @@ func (srv *ManagedServer) evictLRULocked(keep string) {
 			}
 		}
 		if oldest == "" {
-			return
+			break
 		}
 		delete(srv.openDocs, oldest)
-		_ = srv.client.Notify("textDocument/didClose", DidCloseTextDocumentParams{
-			TextDocument: TextDocumentIdentifier{URI: oldest},
-		})
+		evicted = append(evicted, oldest)
 	}
+	return evicted
 }
 
 // CloseDocument closes a document in the server.
-func (m *Manager) CloseDocument(_ context.Context, lang protocol.Language, file string) error {
+func (m *Manager) CloseDocument(ctx context.Context, lang protocol.Language, file string) error {
 	m.mu.RLock()
 	srv, ok := m.servers[lang]
 	m.mu.RUnlock()
@@ -678,6 +744,13 @@ func (m *Manager) CloseDocument(_ context.Context, lang protocol.Language, file 
 
 	uri := fileToURI(file)
 
+	ctx, cancel := context.WithTimeout(ctx, m.requestTimeout())
+	defer cancel()
+	if err := srv.send.lock(ctx); err != nil {
+		return fmt.Errorf("waiting to send didClose: %w", err)
+	}
+	defer srv.send.unlock()
+
 	srv.mu.Lock()
 	if _, ok := srv.openDocs[uri]; !ok {
 		srv.mu.Unlock()
@@ -686,7 +759,7 @@ func (m *Manager) CloseDocument(_ context.Context, lang protocol.Language, file 
 	delete(srv.openDocs, uri)
 	srv.mu.Unlock()
 
-	return srv.client.Notify("textDocument/didClose", DidCloseTextDocumentParams{
+	return srv.client.NotifyCtx(ctx, "textDocument/didClose", DidCloseTextDocumentParams{
 		TextDocument: TextDocumentIdentifier{URI: uri},
 	})
 }
@@ -708,28 +781,40 @@ func (m *Manager) reapIdleServers() {
 
 // reapOnce closes servers that are idle and have no request in flight.
 func (m *Manager) reapOnce() {
+	m.mu.RLock()
+	snapshot := make(map[protocol.Language]*ManagedServer, len(m.servers))
+	for lang, srv := range m.servers {
+		snapshot[lang] = srv
+	}
+	m.mu.RUnlock()
+
 	var toClose []*ManagedServer
 	var langs []protocol.Language
-
-	m.mu.Lock()
-	for lang, srv := range m.servers {
-		srv.mu.Lock()
-		idle := srv.inflight == 0 && time.Since(srv.lastUsed) > m.idleTimeout
-		srv.mu.Unlock()
-
-		if idle {
+	for lang, srv := range snapshot {
+		if !m.idle(srv) {
+			continue
+		}
+		m.mu.Lock()
+		// Re-check under m.mu: a request may have taken the server meanwhile.
+		if m.servers[lang] == srv && m.idle(srv) {
 			toClose = append(toClose, srv)
 			langs = append(langs, lang)
 			delete(m.servers, lang)
 		}
+		m.mu.Unlock()
 	}
-	m.mu.Unlock()
 
 	// Close outside the lock: Close can block waiting for the process to exit.
 	for i, srv := range toClose {
 		m.logger.Info("closing idle LSP server", "language", langs[i])
 		_ = srv.client.Close()
 	}
+}
+
+func (m *Manager) idle(srv *ManagedServer) bool {
+	srv.mu.Lock()
+	defer srv.mu.Unlock()
+	return srv.inflight == 0 && time.Since(srv.lastUsed) > m.idleTimeout
 }
 
 // Close shuts down all LSP servers. It is safe to call multiple times.

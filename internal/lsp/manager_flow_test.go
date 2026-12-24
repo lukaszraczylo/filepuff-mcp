@@ -22,19 +22,33 @@ func testManager(root string) *Manager {
 // injectFake installs a started fake server as the manager's Go server.
 func injectFake(t *testing.T, m *Manager) string {
 	t.Helper()
+	return injectFakeLang(t, m, protocol.LangGo, false)
+}
+
+// injectFakeLang installs a started fake server for lang. A stalled server
+// stops reading stdin after initialize.
+func injectFakeLang(t *testing.T, m *Manager, lang protocol.Language, stall bool) string {
+	t.Helper()
+	if stall {
+		t.Setenv("FAKE_LSP_STALL", "1")
+	} else {
+		t.Setenv("FAKE_LSP_STALL", "")
+	}
 	c, logPath := newFakeClient(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if _, err := c.Call(ctx, "initialize", struct{}{}); err != nil {
 		t.Fatal(err)
 	}
-	m.servers[protocol.LangGo] = &ManagedServer{
+	m.mu.Lock()
+	m.servers[lang] = &ManagedServer{
 		client:   c,
-		language: protocol.LangGo,
+		language: lang,
 		lastUsed: time.Now(),
 		openDocs: make(map[string]*docState),
 		ready:    true,
 	}
+	m.mu.Unlock()
 	t.Cleanup(func() { _ = m.Close() })
 	return logPath
 }
