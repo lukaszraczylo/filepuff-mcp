@@ -59,8 +59,10 @@ type Client struct {
 }
 
 type diagState struct {
-	items []Diagnostic
-	gen   uint64
+	items      []Diagnostic
+	gen        uint64
+	version    int
+	hasVersion bool
 }
 
 // Request represents a JSON-RPC request.
@@ -509,7 +511,11 @@ func (c *Client) storeDiagnostics(p PublishDiagnosticsParams) {
 		}
 	}
 	c.diagGen++
-	c.diags[p.URI] = diagState{items: p.Diagnostics, gen: c.diagGen}
+	st := diagState{items: p.Diagnostics, gen: c.diagGen}
+	if p.Version != nil {
+		st.version, st.hasVersion = *p.Version, true
+	}
+	c.diags[p.URI] = st
 	close(c.diagWake)
 	c.diagWake = make(chan struct{})
 }
@@ -524,14 +530,16 @@ func (c *Client) Diagnostics(uri string) ([]Diagnostic, uint64) {
 }
 
 // WaitDiagnostics waits until diagnostics for uri newer than generation after
-// exist. It returns false when ctx ends or the client closes first.
-func (c *Client) WaitDiagnostics(ctx context.Context, uri string, after uint64) ([]Diagnostic, bool) {
+// exist and, when the server tags them with a version, belong to minVersion or
+// later. It returns false when ctx ends or the client closes first.
+func (c *Client) WaitDiagnostics(ctx context.Context, uri string, after uint64, minVersion int) ([]Diagnostic, bool) {
 	for {
 		c.diagMu.Lock()
 		st := c.diags[uri]
 		wake := c.diagWake
 		c.diagMu.Unlock()
-		if st.gen > after {
+		// A late publish for an older version must not pass for the current text.
+		if st.gen > after && (!st.hasVersion || st.version >= minVersion) {
 			return st.items, true
 		}
 		select {

@@ -348,6 +348,8 @@ type Diagnostic struct {
 
 // PublishDiagnosticsParams are the parameters for textDocument/publishDiagnostics.
 type PublishDiagnosticsParams struct {
+	// Version is the document version the diagnostics belong to; servers may omit it.
+	Version     *int         `json:"version,omitempty"`
 	URI         string       `json:"uri"`
 	Diagnostics []Diagnostic `json:"diagnostics"`
 }

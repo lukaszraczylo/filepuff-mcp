@@ -566,10 +566,17 @@ func (m *Manager) Diagnostics(ctx context.Context, file string) (diags []Diagnos
 		}
 	}
 
+	srv.mu.Lock()
+	var sent int
+	if st, ok := srv.openDocs[uri]; ok {
+		sent = st.version
+	}
+	srv.mu.Unlock()
+
 	wait := min(m.requestTimeout(), DiagnosticsWait)
 	waitCtx, cancel := context.WithTimeout(ctx, wait)
 	defer cancel()
-	items, ok := srv.client.WaitDiagnostics(waitCtx, uri, before)
+	items, ok := srv.client.WaitDiagnostics(waitCtx, uri, before, sent)
 	return items, ok, nil
 }
 
