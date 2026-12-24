@@ -55,3 +55,28 @@ func TestHashParamsDifferentForDifferentQueries(t *testing.T) {
 		t.Error("different queries should produce different hashes")
 	}
 }
+
+func TestDecodeRejectsNegativeOffset(t *testing.T) {
+	if _, _, err := Decode(Encode(-5, "h")); err == nil {
+		t.Error("expected error for negative offset, got nil")
+	}
+}
+
+func TestFingerprintRoundTrip(t *testing.T) {
+	fp := Fingerprint([]string{"a|1|2", "b|3|4"})
+	off, hash, got, err := DecodeWithFingerprint(EncodeWithFingerprint(7, "h", fp))
+	if err != nil || off != 7 || hash != "h" || got != fp {
+		t.Fatalf("round trip: off=%d hash=%q fp=%q err=%v", off, hash, got, err)
+	}
+}
+
+func TestFingerprintOrderSensitive(t *testing.T) {
+	a := Fingerprint([]string{"a", "b"})
+	b := Fingerprint([]string{"b", "a"})
+	if a == b {
+		t.Error("fingerprint must depend on order")
+	}
+	if a != Fingerprint([]string{"a", "b"}) {
+		t.Error("fingerprint must be deterministic")
+	}
+}

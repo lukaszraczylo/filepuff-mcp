@@ -3,10 +3,14 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+
+	json "github.com/goccy/go-json"
 
 	"github.com/lukaszraczylo/mcp-filepuff/internal/cursor"
 	"github.com/lukaszraczylo/mcp-filepuff/internal/parser"
@@ -15,24 +19,51 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
+const (
+	defaultASTMaxResults = 50
+	maxASTMaxResults     = 1000
+	// astCountCap bounds the match count kept while walking; larger totals print as "N+".
+	astCountCap = 10000
+)
+
 // astQueryParams holds resolved parameters for an AST query invocation.
 type astQueryParams struct {
+	inFile      string
+	cursorFP    string
 	pattern     string
 	language    string
 	nameMatches string
 	nameExact   string
+	notInFile   string
+	format      string
+	queryHash   string
 	kindIn      []string
 	paths       []string
 	maxResults  int
-	format      string
 	offset      int
-	queryHash   string
+	hasCursor   bool
 	verbose     bool
 }
 
+// astCandidate is a file selected for parsing.
+type astCandidate struct {
+	path  string
+	stamp string
+}
+
+// astWalkResult is the outcome of an AST query walk.
+type astWalkResult struct {
+	fingerprint string
+	warnings    []string
+	window      []query.MatchResult
+	total       int
+	scanned     int
+	failed      int
+	capped      bool
+}
+
 // resolveASTQueryParams parses the request and resolves session-pref defaults.
-// Returns (params, errorResult, error); when errorResult is non-nil, the caller
-// should return it directly.
+// When the returned error result is non-nil, the caller should return it directly.
 func (s *Server) resolveASTQueryParams(request mcp.CallToolRequest) (*astQueryParams, *mcp.CallToolResult) {
 	pattern, err := request.RequireString("pattern")
 	if err != nil {
@@ -48,6 +79,8 @@ func (s *Server) resolveASTQueryParams(request mcp.CallToolRequest) (*astQueryPa
 		language:    language,
 		nameMatches: request.GetString("name_matches", ""),
 		nameExact:   request.GetString("name_exact", ""),
+		inFile:      request.GetString("in_file", ""),
+		notInFile:   request.GetString("not_in_file", ""),
 		kindIn:      request.GetStringSlice("kind_in", nil),
 		paths:       request.GetStringSlice("paths", nil),
 		verbose:     request.GetBool("verbose", false),
@@ -60,7 +93,13 @@ func (s *Server) resolveASTQueryParams(request mcp.CallToolRequest) (*astQueryPa
 		prefsMaxResults = sp.DefaultMaxResults
 		prefsFormat = sp.ASTQueryFormat
 	}
-	p.maxResults = effectiveInt(request, "max_results", prefsMaxResults, 50)
+	p.maxResults = effectiveInt(request, "max_results", prefsMaxResults, defaultASTMaxResults)
+	if p.maxResults < 1 {
+		return nil, mcp.NewToolResultError(fmt.Sprintf("max_results must be at least 1, got %d", p.maxResults))
+	}
+	if p.maxResults > maxASTMaxResults {
+		p.maxResults = maxASTMaxResults
+	}
 
 	p.format = request.GetString("format", "")
 	if p.format == "" {
@@ -74,17 +113,10 @@ func (s *Server) resolveASTQueryParams(request mcp.CallToolRequest) (*astQueryPa
 		}
 	}
 
-	p.queryHash = cursor.HashParams(map[string]string{
-		"pattern":      p.pattern,
-		"language":     p.language,
-		"name_matches": p.nameMatches,
-		"name_exact":   p.nameExact,
-		"kind_in":      strings.Join(p.kindIn, ","),
-		"paths":        strings.Join(p.paths, ","),
-	})
+	p.queryHash = astQueryHash(p)
 
 	if cursorStr := request.GetString("cursor", ""); cursorStr != "" {
-		off, hash, decErr := cursor.Decode(cursorStr)
+		off, hash, fp, decErr := cursor.DecodeWithFingerprint(cursorStr)
 		if decErr != nil {
 			return nil, mcp.NewToolResultError(fmt.Sprintf("invalid cursor: %s", decErr))
 		}
@@ -92,35 +124,49 @@ func (s *Server) resolveASTQueryParams(request mcp.CallToolRequest) (*astQueryPa
 			return nil, mcp.NewToolResultError("cursor is for a different query, re-run without cursor")
 		}
 		p.offset = off
+		p.cursorFP = fp
+		p.hasCursor = true
 	}
 
 	return p, nil
 }
 
-// runASTQueryWalk walks the configured paths and collects matches.
-func (s *Server) runASTQueryWalk(ctx context.Context, p *astQueryParams, exts []string) []query.MatchResult {
-	astQuery := &query.ASTQuery{
-		Pattern:  p.pattern,
-		Language: p.language,
-		Filters: query.QueryFilters{
-			NameMatches: p.nameMatches,
-			NameExact:   p.nameExact,
-			KindIn:      p.kindIn,
-		},
-	}
+// astQueryHash hashes every parameter that changes which matches a query returns.
+func astQueryHash(p *astQueryParams) string {
+	// Marshalling strings and string slices cannot fail.
+	b, _ := json.Marshal(struct {
+		Pattern     string   `json:"pattern"`
+		Language    string   `json:"language"`
+		NameMatches string   `json:"name_matches"`
+		NameExact   string   `json:"name_exact"`
+		InFile      string   `json:"in_file"`
+		NotInFile   string   `json:"not_in_file"`
+		KindIn      []string `json:"kind_in"`
+		Paths       []string `json:"paths"`
+	}{p.pattern, p.language, p.nameMatches, p.nameExact, p.inFile, p.notInFile, p.kindIn, p.paths})
+	return cursor.HashParams(map[string]string{"params": string(b)})
+}
 
-	// A full walk is required on every page: the cursor's "remaining" count is
-	// derived from the total match count (see buildASTCursorFooter), so the page-1
-	// response can only emit a correct cursor if it has seen every match. Capping
-	// page 1 at max_results made the cursor fire nondeterministically (only when
-	// the last parsed file overshot the cap) with a wrong remaining count. Parse
-	// results are LRU-cached, so re-walking on later pages is mostly file I/O, and
-	// matches below max_results already visit the whole tree regardless.
-	var allResults []query.MatchResult
-	for _, searchPath := range p.paths {
+// collectASTCandidates lists the files to parse in deterministic path order.
+// Unusable search paths become warnings. It returns an error when no path is usable.
+func (s *Server) collectASTCandidates(ctx context.Context, p *astQueryParams, exts []string) ([]astCandidate, []string, int, error) {
+	var (
+		files    []astCandidate
+		warnings []string
+		failed   int
+		usable   int
+	)
+	for _, rawPath := range p.paths {
+		searchPath := s.cfg.ResolvePath(rawPath)
 		if !s.cfg.IsPathAllowed(searchPath) {
+			warnings = append(warnings, fmt.Sprintf("path outside workspace root: %s", rawPath))
 			continue
 		}
+		if _, err := os.Stat(searchPath); err != nil {
+			warnings = append(warnings, fmt.Sprintf("path not found: %s", rawPath))
+			continue
+		}
+		usable++
 
 		walkErr := filepath.Walk(searchPath, func(path string, info os.FileInfo, err error) error {
 			select {
@@ -129,11 +175,12 @@ func (s *Server) runASTQueryWalk(ctx context.Context, p *astQueryParams, exts []
 			default:
 			}
 			if err != nil {
+				failed++
 				return nil
 			}
 			if info.IsDir() {
 				// Skip hidden and dependency dirs (third-party code that would
-				// flood results), but never the walk root itself — the caller
+				// flood results), but never the walk root itself: the caller
 				// explicitly targeted it, e.g. paths:["vendor/foo"].
 				if path != searchPath && (strings.HasPrefix(info.Name(), ".") || isDependencyDir(info.Name())) {
 					return filepath.SkipDir
@@ -143,34 +190,116 @@ func (s *Server) runASTQueryWalk(ctx context.Context, p *astQueryParams, exts []
 			if !hasAnySuffix(path, exts) {
 				return nil
 			}
-
-			// Skip oversized files before reading them off disk.
+			if info.Mode()&os.ModeSymlink != 0 {
+				if !s.cfg.FollowSymlinks {
+					return nil
+				}
+				// Walk reports the link itself; size and mtime come from the target.
+				target, statErr := os.Stat(path)
+				if statErr != nil || target.IsDir() {
+					return nil
+				}
+				info = target
+			}
+			// IsPathAllowed resolves symlinks, so a link leaving the workspace is skipped.
+			if !s.cfg.IsPathAllowed(path) {
+				return nil
+			}
 			if info.Size() > s.cfg.MaxFileSize {
 				return nil
 			}
-
-			content, err := os.ReadFile(path)
-			if err != nil {
-				return nil
-			}
-
-			result, err := s.parser.Parse(ctx, path, content)
-			if err != nil {
-				return nil
-			}
-			matches, err := s.matcher.Match(ctx, astQuery, result.Tree, content, path)
-			if err != nil {
-				return nil
-			}
-			allResults = append(allResults, matches...)
+			files = append(files, astCandidate{
+				path:  path,
+				stamp: path + "|" + strconv.FormatInt(info.Size(), 10) + "|" + strconv.FormatInt(info.ModTime().UnixNano(), 10),
+			})
 			return nil
 		})
 		if walkErr != nil {
+			if ctx.Err() != nil {
+				return nil, nil, 0, ctx.Err()
+			}
 			s.logger.Warn("error walking path", "path", searchPath, "error", walkErr)
 		}
 	}
-	return allResults
+	if usable == 0 {
+		return nil, nil, 0, fmt.Errorf("no searchable path: %s", strings.Join(warnings, "; "))
+	}
+	return files, warnings, failed, nil
 }
+
+// runASTQueryWalk walks the configured paths and returns the requested result
+// window plus the total match count. Only the [offset, offset+max) window is
+// kept in memory, and counting stops at astCountCap.
+func (s *Server) runASTQueryWalk(ctx context.Context, p *astQueryParams, exts []string) (*astWalkResult, error) {
+	astQuery := &query.ASTQuery{
+		Pattern:  p.pattern,
+		Language: p.language,
+		Filters: query.QueryFilters{
+			NameMatches: p.nameMatches,
+			NameExact:   p.nameExact,
+			KindIn:      p.kindIn,
+			InFile:      p.inFile,
+			NotInFile:   p.notInFile,
+		},
+	}
+
+	files, warnings, failed, err := s.collectASTCandidates(ctx, p, exts)
+	if err != nil {
+		return nil, err
+	}
+	stamps := make([]string, len(files))
+	for i, f := range files {
+		stamps[i] = f.stamp
+	}
+	res := &astWalkResult{
+		warnings:    warnings,
+		failed:      failed,
+		fingerprint: cursor.Fingerprint(stamps),
+	}
+	if p.hasCursor && p.cursorFP != res.fingerprint {
+		return res, errResultsChanged
+	}
+
+	// A full walk is required on every page so the cursor's "remaining" count is
+	// accurate. Parse results are LRU-cached, so re-walking is mostly file I/O.
+	windowEnd := p.offset + p.maxResults
+	for _, f := range files {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		res.scanned++
+		content, readErr := os.ReadFile(f.path)
+		if readErr != nil {
+			res.failed++
+			continue
+		}
+		parsed, parseErr := s.parser.Parse(ctx, f.path, content)
+		if parseErr != nil {
+			res.failed++
+			continue
+		}
+		matches, matchErr := s.matcher.Match(ctx, astQuery, parsed.Tree, content, f.path)
+		if matchErr != nil {
+			res.failed++
+			continue
+		}
+		for _, m := range matches {
+			if res.total >= p.offset && res.total < windowEnd {
+				res.window = append(res.window, m)
+			}
+			res.total++
+		}
+		if res.total >= astCountCap {
+			res.total = astCountCap
+			res.capped = true
+			break
+		}
+	}
+	return res, nil
+}
+
+// errResultsChanged reports that the files behind a cursor differ from the first page.
+var errResultsChanged = errors.New("results changed since the cursor was issued, re-run without cursor")
 
 // isDependencyDir reports whether name is a well-known third-party dependency
 // directory that ast_query skips by default. These hold vendored/installed code,
@@ -196,21 +325,17 @@ func hasAnySuffix(path string, suffixes []string) bool {
 }
 
 // buildASTCursorFooter computes the cursor footer line for truncated results.
-func buildASTCursorFooter(total, offset, maxResults int, queryHash string) string {
-	if offset > 0 && offset < total {
-		totalAfterOffset := total - offset
-		if maxResults > 0 && totalAfterOffset > maxResults {
-			remaining := totalAfterOffset - maxResults
-			nextOffset := offset + maxResults
-			nextCursor := cursor.Encode(nextOffset, queryHash)
-			return fmt.Sprintf("[cursor: %s, remaining: %d]", nextCursor, remaining)
-		}
-	} else if offset == 0 && maxResults > 0 && total > maxResults {
-		remaining := total - maxResults
-		nextCursor := cursor.Encode(maxResults, queryHash)
-		return fmt.Sprintf("[cursor: %s, remaining: %d]", nextCursor, remaining)
+// capped marks total as a lower bound.
+func buildASTCursorFooter(total, offset, maxResults int, queryHash, fingerprint string, capped bool) string {
+	if maxResults <= 0 || offset >= total || total-offset <= maxResults {
+		return ""
 	}
-	return ""
+	remaining := strconv.Itoa(total - offset - maxResults)
+	if capped {
+		remaining += "+"
+	}
+	nextCursor := cursor.EncodeWithFingerprint(offset+maxResults, queryHash, fingerprint)
+	return fmt.Sprintf("[cursor: %s, remaining: %s]", nextCursor, remaining)
 }
 
 // handleASTQuery handles the ast_query tool.
@@ -232,18 +357,43 @@ func (s *Server) handleASTQuery(ctx context.Context, request mcp.CallToolRequest
 		p.paths = []string{s.cfg.WorkspaceRoot}
 	}
 
+	lang := protocol.ParseLanguage(p.language)
 	exts := languageToExtensions(p.language)
 	if len(exts) == 0 {
 		return mcp.NewToolResultError(fmt.Sprintf("unsupported language: %s (supported: go, typescript, javascript, python, c, cpp, html, vue, elixir, rust)", p.language)), nil
 	}
+	if _, err := query.ParsePattern(p.pattern); err != nil {
+		return mcp.NewToolResultError(fmt.Sprintf("invalid pattern: %s", err)), nil
+	}
+	p.language = string(lang)
 
-	allResults := s.runASTQueryWalk(ctx, p, exts)
-	cursorFooter := buildASTCursorFooter(len(allResults), p.offset, p.maxResults, p.queryHash)
+	res, err := s.runASTQueryWalk(ctx, p, exts)
+	if err != nil {
+		if ctx.Err() != nil {
+			return mcp.NewToolResultError("request cancelled"), nil
+		}
+		return mcp.NewToolResultError(err.Error()), nil
+	}
 
-	// The formatter emits cursorFooter in place of its "[remaining: N]" hint when
-	// results are truncated; no fragile placeholder string-replacement needed.
-	output := query.FormatResultsWithCursor(allResults, p.maxResults, p.format, p.offset, p.verbose, cursorFooter)
-	return mcp.NewToolResultText(output), nil
+	cursorFooter := buildASTCursorFooter(res.total, p.offset, p.maxResults, p.queryHash, res.fingerprint, res.capped)
+
+	var sb strings.Builder
+	for _, w := range res.warnings {
+		fmt.Fprintf(&sb, "[warning: %s]\n", w)
+	}
+	if len(res.window) == 0 {
+		fmt.Fprintf(&sb, "No matches found. [scanned %d files]\n", res.scanned)
+	} else {
+		sb.WriteString(query.FormatResultsWithCursor(res.window, p.maxResults, p.format, 0, p.verbose, ""))
+		if cursorFooter != "" {
+			sb.WriteString(cursorFooter)
+			sb.WriteByte('\n')
+		}
+	}
+	if res.failed > 0 {
+		fmt.Fprintf(&sb, "[%d files failed]\n", res.failed)
+	}
+	return mcp.NewToolResultText(sb.String()), nil
 }
 
 // generateASTSummary generates a summary of symbols in the file.

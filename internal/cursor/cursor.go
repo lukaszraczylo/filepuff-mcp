@@ -17,15 +17,24 @@ import (
 	json "github.com/goccy/go-json"
 )
 
+const fingerprintBytes = 8
+
 // payload is the JSON structure inside a cursor.
 type payload struct {
-	Offset    int    `json:"offset"`
-	QueryHash string `json:"query_hash"`
+	QueryHash   string `json:"query_hash"`
+	Fingerprint string `json:"fp,omitempty"`
+	Offset      int    `json:"offset"`
 }
 
 // Encode creates an opaque cursor string from an offset and query hash.
 func Encode(offset int, queryHash string) string {
-	p := payload{Offset: offset, QueryHash: queryHash}
+	return EncodeWithFingerprint(offset, queryHash, "")
+}
+
+// EncodeWithFingerprint is like Encode and also embeds a fingerprint of the
+// result stream, so a later page can detect that the underlying data changed.
+func EncodeWithFingerprint(offset int, queryHash, fingerprint string) string {
+	p := payload{Offset: offset, QueryHash: queryHash, Fingerprint: fingerprint}
 	// Marshalling a struct of two scalar fields (int, string) cannot fail, so the
 	// error is intentionally ignored.
 	b, _ := json.Marshal(p)
@@ -34,15 +43,35 @@ func Encode(offset int, queryHash string) string {
 
 // Decode parses a cursor string. Returns offset, queryHash, error.
 func Decode(cursor string) (int, string, error) {
+	offset, hash, _, err := DecodeWithFingerprint(cursor)
+	return offset, hash, err
+}
+
+// DecodeWithFingerprint parses a cursor string. Returns offset, queryHash,
+// fingerprint, error. A negative offset is rejected.
+func DecodeWithFingerprint(cursor string) (int, string, string, error) {
 	b, err := base64.RawURLEncoding.DecodeString(cursor)
 	if err != nil {
-		return 0, "", fmt.Errorf("invalid cursor encoding: %w", err)
+		return 0, "", "", fmt.Errorf("invalid cursor encoding: %w", err)
 	}
 	var p payload
 	if err := json.Unmarshal(b, &p); err != nil {
-		return 0, "", fmt.Errorf("invalid cursor payload: %w", err)
+		return 0, "", "", fmt.Errorf("invalid cursor payload: %w", err)
 	}
-	return p.Offset, p.QueryHash, nil
+	if p.Offset < 0 {
+		return 0, "", "", fmt.Errorf("invalid cursor offset %d", p.Offset)
+	}
+	return p.Offset, p.QueryHash, p.Fingerprint, nil
+}
+
+// Fingerprint returns a short, order-sensitive digest of items.
+func Fingerprint(items []string) string {
+	h := sha256.New()
+	for _, it := range items {
+		h.Write([]byte(it))
+		h.Write([]byte{'\n'})
+	}
+	return hex.EncodeToString(h.Sum(nil)[:fingerprintBytes])
 }
 
 // HashParams computes a deterministic query hash from a set of key=value params.
