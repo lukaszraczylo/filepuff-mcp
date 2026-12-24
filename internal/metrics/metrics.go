@@ -4,6 +4,7 @@ package metrics
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strings"
 	"sync"
@@ -102,8 +103,8 @@ type Histogram struct {
 	labels  map[string]string
 	buckets []float64
 	counts  []atomic.Int64
-	sum     atomic.Int64 // sum of all observed values (in nanoseconds for durations)
-	count   atomic.Int64 // total count of observations
+	sum     atomic.Uint64 // float64 bits of the sum of observed values
+	count   atomic.Int64  // total count of observations
 }
 
 // DefaultDurationBuckets are default buckets for request durations (in seconds).
@@ -131,11 +132,19 @@ func NewHistogram(name, help string, labels map[string]string, buckets []float64
 	return h
 }
 
-// Observe records a value in the histogram.
+// Observe records a value in the histogram. NaN and infinite values are
+// dropped because they would poison the sum permanently.
 func (h *Histogram) Observe(val float64) {
+	if math.IsNaN(val) || math.IsInf(val, 0) {
+		return
+	}
 	h.count.Add(1)
-	// Store sum in nanoseconds for precision with durations
-	h.sum.Add(int64(val * 1e9))
+	for {
+		old := h.sum.Load()
+		if h.sum.CompareAndSwap(old, math.Float64bits(math.Float64frombits(old)+val)) {
+			break
+		}
+	}
 
 	// Find bucket and increment
 	for i, bound := range h.buckets {
@@ -160,10 +169,24 @@ func (h *Histogram) Count() int64 {
 
 // Sum returns the sum of all observations.
 func (h *Histogram) Sum() float64 {
-	return float64(h.sum.Load()) / 1e9
+	return math.Float64frombits(h.sum.Load())
 }
 
-// Registry holds all registered metrics.
+// Reset zeroes all buckets, the sum and the count. It is not atomic across
+// fields, so a concurrent Observe can be partially cleared.
+func (h *Histogram) Reset() {
+	for i := range h.counts {
+		h.counts[i].Store(0)
+	}
+	h.sum.Store(0)
+	h.count.Store(0)
+}
+
+// Registry holds all registered metrics. Every distinct label set creates a
+// new series that lives as long as the registry, so label values must come
+// from a small bounded set (never paths, user input or error text). Registering
+// an existing name and label set returns the first registration, and a
+// differing help text or bucket list is ignored.
 type Registry struct {
 	mu         sync.RWMutex
 	counters   map[string]*Counter
@@ -252,83 +275,89 @@ func metricKey(name string, labels map[string]string) string {
 	if len(labels) == 0 {
 		return name
 	}
-	var parts []string
-	for k, v := range labels {
-		parts = append(parts, fmt.Sprintf("%s=%q", k, v))
-	}
-	sort.Strings(parts)
-	return name + "{" + strings.Join(parts, ",") + "}"
+	return name + formatLabels(labels)
 }
 
-// formatLabels formats labels for Prometheus output.
-func formatLabels(labels map[string]string) string {
-	if len(labels) == 0 {
+var (
+	labelValueEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
+	helpEscaper       = strings.NewReplacer(`\`, `\\`, "\n", `\n`)
+)
+
+// formatLabels formats labels for Prometheus output, with extra appended last.
+func formatLabels(labels map[string]string, extra ...string) string {
+	if len(labels) == 0 && len(extra) == 0 {
 		return ""
 	}
-	var parts []string
-	for k, v := range labels {
-		parts = append(parts, fmt.Sprintf("%s=%q", k, v))
+	keys := make([]string, 0, len(labels))
+	for k := range labels {
+		keys = append(keys, k)
 	}
-	sort.Strings(parts)
+	sort.Strings(keys)
+	parts := make([]string, 0, len(keys)+len(extra)/2)
+	for _, k := range keys {
+		parts = append(parts, k+`="`+labelValueEscaper.Replace(labels[k])+`"`)
+	}
+	for i := 0; i+1 < len(extra); i += 2 {
+		parts = append(parts, extra[i]+`="`+labelValueEscaper.Replace(extra[i+1])+`"`)
+	}
 	return "{" + strings.Join(parts, ",") + "}"
 }
 
-// Expose returns all metrics in Prometheus text format.
+// writeHeader writes HELP and TYPE once per metric name.
+func writeHeader(sb *strings.Builder, seen map[string]bool, name, help, typ string) {
+	if seen[name] {
+		return
+	}
+	seen[name] = true
+	if help != "" {
+		fmt.Fprintf(sb, "# HELP %s %s\n", name, helpEscaper.Replace(help))
+	}
+	fmt.Fprintf(sb, "# TYPE %s %s\n", name, typ)
+}
+
+// sortedKeys returns the map keys in order so output is deterministic.
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// Expose returns all metrics in Prometheus text format, sorted by series key.
 func (r *Registry) Expose() string {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 
 	var sb strings.Builder
+	seen := make(map[string]bool)
 
-	// Export counters
-	for _, c := range r.counters {
-		if c.help != "" {
-			fmt.Fprintf(&sb, "# HELP %s %s\n", c.name, c.help)
-		}
-		fmt.Fprintf(&sb, "# TYPE %s counter\n", c.name)
+	for _, k := range sortedKeys(r.counters) {
+		c := r.counters[k]
+		writeHeader(&sb, seen, c.name, c.help, "counter")
 		fmt.Fprintf(&sb, "%s%s %d\n", c.name, formatLabels(c.labels), c.value.Load())
 	}
 
-	// Export gauges
-	for _, g := range r.gauges {
-		if g.help != "" {
-			fmt.Fprintf(&sb, "# HELP %s %s\n", g.name, g.help)
-		}
-		fmt.Fprintf(&sb, "# TYPE %s gauge\n", g.name)
+	for _, k := range sortedKeys(r.gauges) {
+		g := r.gauges[k]
+		writeHeader(&sb, seen, g.name, g.help, "gauge")
 		fmt.Fprintf(&sb, "%s%s %d\n", g.name, formatLabels(g.labels), g.value.Load())
 	}
 
-	// Export histograms
-	for _, h := range r.histograms {
-		if h.help != "" {
-			fmt.Fprintf(&sb, "# HELP %s %s\n", h.name, h.help)
-		}
-		fmt.Fprintf(&sb, "# TYPE %s histogram\n", h.name)
+	for _, k := range sortedKeys(r.histograms) {
+		h := r.histograms[k]
+		writeHeader(&sb, seen, h.name, h.help, "histogram")
 
-		// Cumulative bucket counts
 		var cumulative int64
 		for i, bound := range h.buckets {
 			cumulative += h.counts[i].Load()
-			labelStr := formatLabels(h.labels)
-			if labelStr == "" {
-				fmt.Fprintf(&sb, "%s_bucket{le=\"%g\"} %d\n", h.name, bound, cumulative)
-			} else {
-				// Insert le label into existing labels
-				fmt.Fprintf(&sb, "%s_bucket%s %d\n", h.name,
-					strings.Replace(labelStr, "}", fmt.Sprintf(",le=\"%g\"}", bound), 1), cumulative)
-			}
-		}
-		// +Inf bucket
-		cumulative += h.counts[len(h.buckets)].Load()
-		labelStr := formatLabels(h.labels)
-		if labelStr == "" {
-			fmt.Fprintf(&sb, "%s_bucket{le=\"+Inf\"} %d\n", h.name, cumulative)
-		} else {
 			fmt.Fprintf(&sb, "%s_bucket%s %d\n", h.name,
-				strings.Replace(labelStr, "}", ",le=\"+Inf\"}", 1), cumulative)
+				formatLabels(h.labels, "le", fmt.Sprintf("%g", bound)), cumulative)
 		}
+		cumulative += h.counts[len(h.buckets)].Load()
+		fmt.Fprintf(&sb, "%s_bucket%s %d\n", h.name, formatLabels(h.labels, "le", "+Inf"), cumulative)
 
-		// Sum and count
 		fmt.Fprintf(&sb, "%s_sum%s %g\n", h.name, formatLabels(h.labels), h.Sum())
 		fmt.Fprintf(&sb, "%s_count%s %d\n", h.name, formatLabels(h.labels), h.count.Load())
 	}
@@ -347,7 +376,9 @@ func (r *Registry) Reset() {
 	for _, g := range r.gauges {
 		g.Set(0)
 	}
-	// Note: Histograms don't have a simple reset due to atomic bucket counts
+	for _, h := range r.histograms {
+		h.Reset()
+	}
 }
 
 // ServerMetrics provides pre-defined metrics for the MCP server.

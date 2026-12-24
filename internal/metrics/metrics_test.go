@@ -1,6 +1,7 @@
 package metrics
 
 import (
+	"math"
 	"strings"
 	"sync"
 	"testing"
@@ -569,3 +570,95 @@ func TestFormatLabels(t *testing.T) {
 type testError struct{}
 
 func (e *testError) Error() string { return "test error" }
+
+func TestExposeHeadersOncePerName(t *testing.T) {
+	r := NewRegistry()
+	r.Counter("req_total", "requests", map[string]string{"tool": "a"}).Inc()
+	r.Counter("req_total", "requests", map[string]string{"tool": "b"}).Inc()
+	r.Histogram("dur", "d", map[string]string{"tool": "a"}, []float64{1}).Observe(0.5)
+	r.Histogram("dur", "d", map[string]string{"tool": "b"}, []float64{1}).Observe(0.5)
+
+	out := r.Expose()
+	for _, h := range []string{"# TYPE req_total counter", "# HELP req_total requests", "# TYPE dur histogram"} {
+		if n := strings.Count(out, h); n != 1 {
+			t.Errorf("%q appears %d times, want 1", h, n)
+		}
+	}
+	for i := 0; i < 20; i++ {
+		if r.Expose() != out {
+			t.Fatal("Expose output is not deterministic")
+		}
+	}
+}
+
+func TestExposeLabelEscaping(t *testing.T) {
+	r := NewRegistry()
+	r.Counter("c", "line1\nline2", map[string]string{"k": "a\"b\\c\nd}"}).Inc()
+	r.Histogram("h", "", map[string]string{"k": "x}y"}, []float64{1}).Observe(0.5)
+	out := r.Expose()
+
+	if !strings.Contains(out, `c{k="a\"b\\c\nd}"} 1`) {
+		t.Errorf("counter label not escaped: %q", out)
+	}
+	if !strings.Contains(out, "# HELP c line1\\nline2\n") {
+		t.Errorf("help not escaped: %q", out)
+	}
+	if !strings.Contains(out, `h_bucket{k="x}y",le="1"} 1`) || !strings.Contains(out, `h_bucket{k="x}y",le="+Inf"} 1`) {
+		t.Errorf("le label misplaced with brace in value: %q", out)
+	}
+}
+
+func TestHistogramObserveInvalid(t *testing.T) {
+	tests := []struct {
+		name string
+		val  float64
+	}{
+		{"nan", math.NaN()},
+		{"pos inf", math.Inf(1)},
+		{"neg inf", math.Inf(-1)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := NewHistogram("h", "", nil, []float64{1})
+			h.Observe(tt.val)
+			if h.Count() != 0 || h.Sum() != 0 {
+				t.Errorf("count=%d sum=%v, want dropped", h.Count(), h.Sum())
+			}
+		})
+	}
+
+	t.Run("large value does not overflow sum", func(t *testing.T) {
+		h := NewHistogram("h", "", nil, []float64{1})
+		h.Observe(1e12)
+		h.Observe(1e12)
+		if h.Sum() != 2e12 {
+			t.Errorf("sum = %v, want 2e12", h.Sum())
+		}
+	})
+}
+
+func TestRegistryResetHistograms(t *testing.T) {
+	r := NewRegistry()
+	h := r.Histogram("h", "", nil, []float64{1})
+	h.Observe(0.5)
+	h.Observe(5)
+	r.Reset()
+	if h.Count() != 0 || h.Sum() != 0 {
+		t.Errorf("count=%d sum=%v after Reset", h.Count(), h.Sum())
+	}
+	if !strings.Contains(r.Expose(), `h_bucket{le="+Inf"} 0`) {
+		t.Errorf("buckets not cleared: %q", r.Expose())
+	}
+}
+
+func TestRegistryKeepsFirstRegistration(t *testing.T) {
+	r := NewRegistry()
+	h1 := r.Histogram("h", "first", nil, []float64{1})
+	h2 := r.Histogram("h", "second", nil, []float64{1, 2, 3})
+	if h1 != h2 {
+		t.Fatal("expected first registration to be returned")
+	}
+	if !strings.Contains(r.Expose(), "# HELP h first") {
+		t.Error("help from first registration expected")
+	}
+}
