@@ -2,8 +2,16 @@ package server
 
 import (
 	"context"
+	"io"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	"github.com/lukaszraczylo/mcp-filepuff/internal/lsp"
 	"github.com/mark3labs/mcp-go/mcp"
@@ -239,6 +247,217 @@ func TestResolveLSPSymbolPosition(t *testing.T) {
 		}
 		if !strings.Contains(errorText(errRes), "not found") {
 			t.Errorf("expected 'not found' in error, got: %s", errorText(errRes))
+		}
+	})
+}
+
+func callLSP(t *testing.T, srv *Server, args map[string]interface{}) (string, bool) {
+	t.Helper()
+	req := mcp.CallToolRequest{}
+	req.Params.Arguments = args
+	res, err := srv.handleLSPQuery(context.Background(), req)
+	if err != nil {
+		t.Fatalf("handleLSPQuery error: %v", err)
+	}
+	if res == nil || len(res.Content) == 0 {
+		t.Fatal("empty result")
+	}
+	return errorText(res), res.IsError
+}
+
+func withLSPManager(t *testing.T, srv *Server, root string, timeout time.Duration) {
+	t.Helper()
+	srv.lspManager = lsp.NewManager(root, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	srv.lspManager.SetTimeout(timeout)
+	t.Cleanup(func() { _ = srv.lspManager.Close() })
+}
+
+// shimGopls puts a gopls script with the given body first on PATH.
+func shimGopls(t *testing.T, body string) {
+	t.Helper()
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "gopls"), []byte("#!/bin/sh\n"+body+"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+}
+
+func TestLSPQueryValidation(t *testing.T) {
+	tmp := t.TempDir()
+	f := writeFile(t, tmp, "main.go", "package main\n\nfunc Unique() {}\n")
+
+	t.Run("nil manager is an error not a panic", func(t *testing.T) {
+		srv := newTestServer(t, tmp)
+		text, isErr := callLSP(t, srv, map[string]interface{}{"action": "hover", "file": f, "line": 1, "column": 1})
+		if !isErr || !strings.Contains(text, "disabled") {
+			t.Errorf("got %q (error=%v)", text, isErr)
+		}
+	})
+
+	srv := newTestServer(t, tmp)
+	withLSPManager(t, srv, tmp, time.Second)
+
+	tests := []struct {
+		name string
+		args map[string]interface{}
+		want []string
+	}{
+		{"unknown action lists all", map[string]interface{}{"action": "explode", "file": f},
+			[]string{"hover", "definition", "references", "rename", "diagnostics"}},
+		{"symbol_name with line", map[string]interface{}{"action": "hover", "file": f, "symbol_name": "Unique", "line": 3},
+			[]string{"symbol_name cannot be combined"}},
+		{"symbol_name with column", map[string]interface{}{"action": "hover", "file": f, "symbol_name": "Unique", "column": 2},
+			[]string{"symbol_name cannot be combined"}},
+		{"rename needs new_name", map[string]interface{}{"action": "rename", "file": f, "line": 3, "column": 6},
+			[]string{"new_name is required"}},
+		{"new_name only for rename", map[string]interface{}{"action": "hover", "file": f, "line": 3, "column": 6, "new_name": "x"},
+			[]string{"new_name is only valid for action=rename"}},
+		{"diagnostics rejects position", map[string]interface{}{"action": "diagnostics", "file": f, "line": 3},
+			[]string{"line is not valid for action=diagnostics"}},
+		{"compact only for references", map[string]interface{}{"action": "rename", "file": f, "line": 3, "column": 6, "new_name": "x", "compact": true},
+			[]string{"compact is only valid for action=references"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			text, isErr := callLSP(t, srv, tt.args)
+			if !isErr {
+				t.Fatalf("expected error, got %q", text)
+			}
+			for _, w := range tt.want {
+				if !strings.Contains(text, w) {
+					t.Errorf("error %q lacks %q", text, w)
+				}
+			}
+		})
+	}
+}
+
+func TestHoverFallbackOnlyWhenServerMissing(t *testing.T) {
+	tmp := t.TempDir()
+	f := writeFile(t, tmp, "main.go", "package main\n\nfunc Unique() {}\n")
+	args := map[string]interface{}{"action": "hover", "file": f, "line": 3, "column": 6}
+
+	tests := []struct {
+		name         string
+		shim         string
+		emptyPath    bool
+		wantFallback bool
+		wantInError  string
+	}{
+		{name: "server not installed falls back", emptyPath: true, wantFallback: true},
+		{name: "server dies at init is an error", shim: "exit 1", wantInError: "hover failed"},
+		{name: "server hangs at init is an error", shim: "sleep 30", wantInError: "hover"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.emptyPath {
+				t.Setenv("PATH", t.TempDir())
+			} else {
+				shimGopls(t, tt.shim)
+			}
+			srv := newTestServer(t, tmp)
+			withLSPManager(t, srv, tmp, 500*time.Millisecond)
+
+			text, isErr := callLSP(t, srv, args)
+			if tt.wantFallback {
+				if isErr || !strings.Contains(text, "AST fallback") {
+					t.Errorf("want AST fallback, got %q (error=%v)", text, isErr)
+				}
+				return
+			}
+			if !isErr || strings.Contains(text, "AST fallback") || !strings.Contains(text, tt.wantInError) {
+				t.Errorf("want error containing %q without fallback, got %q (error=%v)", tt.wantInError, text, isErr)
+			}
+		})
+	}
+}
+
+func TestReadFilePreviewTruncatesOnRuneBoundary(t *testing.T) {
+	tmp := t.TempDir()
+	srv := newTestServer(t, tmp)
+	for _, pad := range []int{0, 1} {
+		long := strings.Repeat("a", pad) + strings.Repeat("é", PreviewLineMaxLength)
+		f := writeFile(t, tmp, "long.go", long+"\n")
+		out := srv.readFilePreview(f, 1, 0)
+		if !utf8.ValidString(out) {
+			t.Errorf("pad=%d: preview is not valid UTF-8: %q", pad, out)
+		}
+		if !strings.Contains(out, "...") {
+			t.Errorf("pad=%d: preview not truncated", pad)
+		}
+	}
+}
+
+func TestFormatWorkspaceEdit(t *testing.T) {
+	tmp := t.TempDir()
+	srv := newTestServer(t, tmp)
+	f := writeFile(t, tmp, "a.go", "x := \"😀\"; greet()\n")
+	uri := "file://" + f
+
+	edit := &lsp.WorkspaceEdit{
+		DocumentChanges: []lsp.DocumentChange{
+			{TextDocument: &lsp.VersionedTextDocumentIdentifier{URI: uri}, Edits: []lsp.TextEdit{
+				{Range: lsp.Range{Start: lsp.Position{Line: 0, Character: 11}, End: lsp.Position{Line: 0, Character: 16}}, NewText: "welcome"},
+			}},
+			{Kind: "rename", OldURI: uri, NewURI: "file://" + filepath.Join(tmp, "b.go")},
+		},
+	}
+	out := srv.formatWorkspaceEdit(edit, srv.newFileLines(), "welcome")
+	// UTF-16 offset 11 is byte offset 13 (the emoji is 4 bytes, 2 units): 1-indexed col 14.
+	for _, want := range []string{"1 edit(s) in 1 file(s)", "NOT applied", "a.go", "1:14-1:19", `"welcome"`, "rename file a.go -> b.go"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("output lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestLSPQueryWithGopls(t *testing.T) {
+	if _, err := exec.LookPath("gopls"); err != nil {
+		t.Skip("gopls not installed")
+	}
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFile(t, root, "go.mod", "module example.com/e2e\n\ngo 1.21\n")
+	// The emoji makes the byte column of greet differ from its UTF-16 column.
+	src := "package main\n\nfunc greet() string { return \"hi\" }\n\nvar s = \"😀\"; var x = greet()\n\nfunc main() { _, _ = s, x }\n"
+	f := writeFile(t, root, "main.go", src)
+	srv := newTestServer(t, root)
+	withLSPManager(t, srv, root, 90*time.Second)
+
+	byteCol := strings.Index("var s = \"😀\"; var x = greet()", "greet") + 1
+
+	t.Run("hover with multibyte prefix", func(t *testing.T) {
+		text, isErr := callLSP(t, srv, map[string]interface{}{"action": "hover", "file": f, "line": 5, "column": byteCol})
+		if isErr || !strings.Contains(text, "greet") {
+			t.Errorf("got %q (error=%v)", text, isErr)
+		}
+	})
+	t.Run("references report byte columns", func(t *testing.T) {
+		text, isErr := callLSP(t, srv, map[string]interface{}{"action": "references", "file": f, "symbol_name": "greet", "compact": true})
+		if isErr || !strings.Contains(text, "5:"+strconv.Itoa(byteCol)) {
+			t.Errorf("want 5:%d in %q (error=%v)", byteCol, text, isErr)
+		}
+	})
+	t.Run("rename lists edits and leaves the file alone", func(t *testing.T) {
+		text, isErr := callLSP(t, srv, map[string]interface{}{"action": "rename", "file": f, "symbol_name": "greet", "new_name": "welcome"})
+		if isErr || !strings.Contains(text, "2 edit(s)") || !strings.Contains(text, "5:"+strconv.Itoa(byteCol)) {
+			t.Errorf("got %q (error=%v)", text, isErr)
+		}
+		if b, _ := os.ReadFile(f); string(b) != src {
+			t.Error("rename modified the file")
+		}
+	})
+	t.Run("diagnostics see an edit", func(t *testing.T) {
+		if err := os.WriteFile(f, []byte(src+"\nvar broken int = \"text\"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		future := time.Now().Add(time.Minute)
+		_ = os.Chtimes(f, future, future)
+		text, isErr := callLSP(t, srv, map[string]interface{}{"action": "diagnostics", "file": f})
+		if isErr || !strings.Contains(text, "error") || !strings.Contains(text, "string") {
+			t.Errorf("got %q (error=%v)", text, isErr)
 		}
 	})
 }

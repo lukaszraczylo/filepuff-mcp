@@ -3,9 +3,13 @@ package server
 
 import (
 	"context"
+	stderrors "errors"
 	"fmt"
 	"os"
+	"slices"
+	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/lukaszraczylo/mcp-filepuff/internal/lsp"
 	"github.com/lukaszraczylo/mcp-filepuff/internal/parser"
@@ -14,12 +18,27 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
+// lspActions lists every valid lsp_query action.
+var lspActions = []string{"hover", "definition", "references", "rename", "diagnostics"}
+
+const lspActionList = "hover | definition | references | rename | diagnostics"
+
+// maxRenameTextRunes bounds the replacement text shown per rename edit.
+const maxRenameTextRunes = 80
+
 // handleLSPQuery is the unified dispatcher for all LSP operations.
-// action must be one of: "hover", "definition", "references".
+// action must be one of lspActions.
 func (s *Server) handleLSPQuery(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	if s.lspManager == nil {
+		return mcp.NewToolResultError("LSP is disabled (enable_lsp is false)"), nil
+	}
+
 	action, err := request.RequireString("action")
 	if err != nil {
-		return mcp.NewToolResultError("action is required (hover | definition | references)"), nil
+		return mcp.NewToolResultError(fmt.Sprintf("action is required (%s)", lspActionList)), nil
+	}
+	if !slices.Contains(lspActions, action) {
+		return mcp.NewToolResultError(fmt.Sprintf("unknown action %q: must be %s", action, lspActionList)), nil
 	}
 
 	file, err := request.RequireString("file")
@@ -32,9 +51,37 @@ func (s *Server) handleLSPQuery(ctx context.Context, request mcp.CallToolRequest
 		return mcp.NewToolResultError("file is outside workspace root"), nil
 	}
 
+	args := request.GetArguments()
+	for _, name := range []string{"include_declaration", "compact"} {
+		if _, ok := args[name]; ok && action != "references" {
+			return mcp.NewToolResultError(fmt.Sprintf("%s is only valid for action=references", name)), nil
+		}
+	}
+	if _, ok := args["new_name"]; ok && action != "rename" {
+		return mcp.NewToolResultError("new_name is only valid for action=rename"), nil
+	}
+	verbose := request.GetBool("verbose", false)
+
+	if action == "diagnostics" {
+		for _, name := range []string{"line", "column", "symbol_name", "symbol_kind"} {
+			if _, ok := args[name]; ok {
+				return mcp.NewToolResultError(fmt.Sprintf("%s is not valid for action=diagnostics", name)), nil
+			}
+		}
+		return s.lspDiagnostics(ctx, file, verbose)
+	}
+
+	newName := request.GetString("new_name", "")
+	if action == "rename" && newName == "" {
+		return mcp.NewToolResultError("new_name is required for action=rename"), nil
+	}
+
 	// Position can be given directly (line+column) or resolved from a symbol name.
 	var line, col int
 	if symbolName := request.GetString("symbol_name", ""); symbolName != "" {
+		if request.GetInt("line", 0) != 0 || request.GetInt("column", 0) != 0 {
+			return mcp.NewToolResultError("symbol_name cannot be combined with line/column: pass one or the other"), nil
+		}
 		symbolKind := protocol.SymbolKind(request.GetString("symbol_kind", ""))
 		resolvedLine, resolvedCol, errResult := s.resolveLSPSymbolPosition(ctx, file, symbolName, symbolKind)
 		if errResult != nil {
@@ -52,28 +99,14 @@ func (s *Server) handleLSPQuery(ctx context.Context, request mcp.CallToolRequest
 		}
 	}
 
-	verbose := request.GetBool("verbose", false)
-
 	switch action {
 	case "hover":
-		if _, ok := request.GetArguments()["include_declaration"]; ok {
-			return mcp.NewToolResultError("include_declaration is only valid for action=references"), nil
-		}
-		if _, ok := request.GetArguments()["compact"]; ok {
-			return mcp.NewToolResultError("compact is only valid for action=references"), nil
-		}
 		return s.lspHover(ctx, file, line, col, verbose)
-
 	case "definition":
-		if _, ok := request.GetArguments()["include_declaration"]; ok {
-			return mcp.NewToolResultError("include_declaration is only valid for action=references"), nil
-		}
-		if _, ok := request.GetArguments()["compact"]; ok {
-			return mcp.NewToolResultError("compact is only valid for action=references"), nil
-		}
 		return s.lspDefinition(ctx, file, line, col, verbose)
-
-	case "references":
+	case "rename":
+		return s.lspRename(ctx, file, line, col, newName)
+	default:
 		includeDecl := request.GetBool("include_declaration", true)
 		// compact: explicit call-time > session compact_refs pref > true.
 		// Compact (one line per file) is the default — it preserves every
@@ -84,10 +117,74 @@ func (s *Server) handleLSPQuery(ctx context.Context, request mcp.CallToolRequest
 		}
 		compact := effectiveBool(request, "compact", prefsCompact, true)
 		return s.lspReferences(ctx, file, line, col, includeDecl, compact, verbose)
-
-	default:
-		return mcp.NewToolResultError(fmt.Sprintf("unknown action %q: must be hover | definition | references", action)), nil
 	}
+}
+
+// lspErrorResult names the cause of a failed LSP call, including timeouts.
+func lspErrorResult(op string, err error) *mcp.CallToolResult {
+	if stderrors.Is(err, context.DeadlineExceeded) {
+		return mcp.NewToolResultError(fmt.Sprintf("%s timed out waiting for the language server: %s", op, errors.SanitizeError(err)))
+	}
+	return mcp.NewToolResultError(fmt.Sprintf("%s failed: %s", op, errors.SanitizeError(err)))
+}
+
+// fileLines holds file contents by path for column conversion.
+type fileLines struct {
+	s     *Server
+	files map[string][]string
+}
+
+func (s *Server) newFileLines() *fileLines {
+	return &fileLines{s: s, files: make(map[string][]string)}
+}
+
+// line returns the 1-indexed line of an allowed, readable file.
+func (f *fileLines) line(file string, n int) (string, bool) {
+	file = f.s.cfg.ResolvePath(file)
+	lines, ok := f.files[file]
+	if !ok {
+		if f.s.cfg.IsPathAllowed(file) {
+			if content, err := os.ReadFile(file); err == nil {
+				lines = splitLines(string(content))
+			}
+		}
+		f.files[file] = lines
+	}
+	if n < 1 || n > len(lines) {
+		return "", false
+	}
+	return lines[n-1], true
+}
+
+// toUTF16 converts a 1-indexed byte column to the UTF-16 column LSP expects.
+func (f *fileLines) toUTF16(file string, line, col int) int {
+	if text, ok := f.line(file, line); ok {
+		return lsp.ByteColToUTF16(text, col)
+	}
+	return col
+}
+
+// toByteCol converts a 0-indexed UTF-16 character offset to a 0-indexed byte offset.
+func (f *fileLines) toByteCol(file string, line0, char0 int) int {
+	if text, ok := f.line(file, line0+1); ok {
+		return lsp.UTF16ToByteCol(text, char0+1) - 1
+	}
+	return char0
+}
+
+// byteColumns returns locations with start columns converted to byte offsets.
+func (f *fileLines) byteColumns(locs []lsp.Location) []lsp.Location {
+	if locs == nil {
+		return nil
+	}
+	out := make([]lsp.Location, len(locs))
+	for i, loc := range locs {
+		path := lsp.URIToFile(loc.URI)
+		loc.Range.Start.Character = f.toByteCol(path, loc.Range.Start.Line, loc.Range.Start.Character)
+		loc.Range.End.Character = f.toByteCol(path, loc.Range.End.Line, loc.Range.End.Character)
+		out[i] = loc
+	}
+	return out
 }
 
 // resolveLSPSymbolPosition resolves a symbol name to the 1-indexed line:column of
@@ -117,13 +214,21 @@ func (s *Server) resolveLSPSymbolPosition(ctx context.Context, file, symbolName 
 
 // lspHover performs hover (symbol info) for the given position.
 func (s *Server) lspHover(ctx context.Context, file string, line, col int, verbose bool) (*mcp.CallToolResult, error) {
-	hover, err := s.lspManager.Hover(ctx, file, line, col)
+	hover, err := s.lspManager.Hover(ctx, file, line, s.newFileLines().toUTF16(file, line, col))
 	if err != nil {
-		return s.handleSymbolAtFallback(ctx, file, line, col, verbose)
+		// Only a missing server degrades to the AST view. A crash or timeout
+		// must surface so the caller does not mistake a guess for LSP output.
+		if errors.GetCode(err) == errors.ErrLSPServerNotFound {
+			return s.handleSymbolAtFallback(ctx, file, line, col, verbose)
+		}
+		return lspErrorResult("hover", err), nil
 	}
 
 	if hover == nil {
-		return mcp.NewToolResultText("No symbol information available at this position."), nil
+		return mcp.NewToolResultText("No hover information: the language server returned no result at this position."), nil
+	}
+	if strings.TrimSpace(hover.Contents.Value) == "" {
+		return mcp.NewToolResultText("The language server returned an empty hover at this position."), nil
 	}
 
 	var output strings.Builder
@@ -168,14 +273,19 @@ func (s *Server) handleSymbolAtFallback(ctx context.Context, file string, line, 
 
 // lspDefinition finds the definition of the symbol at the given position.
 func (s *Server) lspDefinition(ctx context.Context, file string, line, col int, verbose bool) (*mcp.CallToolResult, error) {
-	locations, err := s.lspManager.Definition(ctx, file, line, col)
+	cols := s.newFileLines()
+	locations, err := s.lspManager.Definition(ctx, file, line, cols.toUTF16(file, line, col))
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("definition lookup failed: %s", errors.SanitizeError(err))), nil
+		return lspErrorResult("definition lookup", err), nil
 	}
 
-	if len(locations) == 0 {
-		return mcp.NewToolResultText("No definition found."), nil
+	if locations == nil {
+		return mcp.NewToolResultText("No definition found (the language server returned no result)."), nil
 	}
+	if len(locations) == 0 {
+		return mcp.NewToolResultText("No definition found (the language server returned an empty list)."), nil
+	}
+	locations = cols.byteColumns(locations)
 
 	var output strings.Builder
 	if verbose {
@@ -200,14 +310,19 @@ func (s *Server) lspDefinition(ctx context.Context, file string, line, col int, 
 
 // lspReferences finds all references to the symbol at the given position.
 func (s *Server) lspReferences(ctx context.Context, file string, line, col int, includeDecl, compact, verbose bool) (*mcp.CallToolResult, error) {
-	locations, err := s.lspManager.References(ctx, file, line, col, includeDecl)
+	cols := s.newFileLines()
+	locations, err := s.lspManager.References(ctx, file, line, cols.toUTF16(file, line, col), includeDecl)
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("references lookup failed: %s", errors.SanitizeError(err))), nil
+		return lspErrorResult("references lookup", err), nil
 	}
 
-	if len(locations) == 0 {
-		return mcp.NewToolResultText("No references found."), nil
+	if locations == nil {
+		return mcp.NewToolResultText("No references found (the language server returned no result)."), nil
 	}
+	if len(locations) == 0 {
+		return mcp.NewToolResultText("No references found (the language server returned an empty list)."), nil
+	}
+	locations = cols.byteColumns(locations)
 
 	// Group by file, preserving encounter order.
 	fileGroups := make(map[string][]lsp.Location)
@@ -223,6 +338,119 @@ func (s *Server) lspReferences(ctx context.Context, file string, line, col int, 
 	}
 
 	return mcp.NewToolResultText(formatReferences(fileGroups, fileOrder, len(locations), compact, verbose)), nil
+}
+
+// lspRename returns the edits a rename needs as a readable per-file list. It
+// never applies them.
+func (s *Server) lspRename(ctx context.Context, file string, line, col int, newName string) (*mcp.CallToolResult, error) {
+	cols := s.newFileLines()
+	edit, err := s.lspManager.Rename(ctx, file, line, cols.toUTF16(file, line, col), newName)
+	if err != nil {
+		return lspErrorResult("rename", err), nil
+	}
+	if edit == nil {
+		return mcp.NewToolResultText("No rename edits: the language server returned no result (the position may not be a renameable symbol)."), nil
+	}
+	return mcp.NewToolResultText(s.formatWorkspaceEdit(edit, cols, newName)), nil
+}
+
+// formatWorkspaceEdit lists a rename's edits per file with byte-based columns.
+func (s *Server) formatWorkspaceEdit(edit *lsp.WorkspaceEdit, cols *fileLines, newName string) string {
+	byFile := make(map[string][]lsp.TextEdit)
+	var ops []string
+	for uri, edits := range edit.Changes {
+		byFile[uri] = append(byFile[uri], edits...)
+	}
+	for _, dc := range edit.DocumentChanges {
+		switch {
+		case dc.TextDocument != nil:
+			byFile[dc.TextDocument.URI] = append(byFile[dc.TextDocument.URI], dc.Edits...)
+		case dc.Kind == "rename":
+			ops = append(ops, fmt.Sprintf("rename file %s -> %s", s.relPath(lsp.URIToFile(dc.OldURI)), s.relPath(lsp.URIToFile(dc.NewURI))))
+		case dc.Kind != "":
+			ops = append(ops, fmt.Sprintf("%s file %s", dc.Kind, s.relPath(lsp.URIToFile(dc.URI))))
+		}
+	}
+
+	uris := make([]string, 0, len(byFile))
+	total := 0
+	for uri, edits := range byFile {
+		uris = append(uris, uri)
+		total += len(edits)
+	}
+	sort.Strings(uris)
+
+	var out strings.Builder
+	fmt.Fprintf(&out, "Rename to %q: %d edit(s) in %d file(s). NOT applied; use edit_apply to change files.\n\n", newName, total, len(uris))
+	for _, uri := range uris {
+		path := lsp.URIToFile(uri)
+		edits := byFile[uri]
+		sort.SliceStable(edits, func(i, j int) bool {
+			a, b := edits[i].Range.Start, edits[j].Range.Start
+			return a.Line < b.Line || (a.Line == b.Line && a.Character < b.Character)
+		})
+		fmt.Fprintf(&out, "**%s** (%d)\n", s.relPath(path), len(edits))
+		for _, e := range edits {
+			r := e.Range
+			fmt.Fprintf(&out, "  %d:%d-%d:%d -> %q\n",
+				r.Start.Line+1, cols.toByteCol(path, r.Start.Line, r.Start.Character)+1,
+				r.End.Line+1, cols.toByteCol(path, r.End.Line, r.End.Character)+1,
+				truncateRunes(e.NewText, maxRenameTextRunes))
+		}
+		out.WriteString("\n")
+	}
+	for _, op := range ops {
+		fmt.Fprintf(&out, "file operation: %s\n", op)
+	}
+	return out.String()
+}
+
+var diagnosticSeverity = map[int]string{1: "error", 2: "warning", 3: "info", 4: "hint"}
+
+// lspDiagnostics returns the diagnostics the language server reports for a file.
+func (s *Server) lspDiagnostics(ctx context.Context, file string, verbose bool) (*mcp.CallToolResult, error) {
+	diags, fresh, err := s.lspManager.Diagnostics(ctx, file)
+	if err != nil {
+		return lspErrorResult("diagnostics", err), nil
+	}
+	rel := s.relPath(file)
+	if len(diags) == 0 {
+		if !fresh {
+			return mcp.NewToolResultText(fmt.Sprintf("No diagnostics received for %s: the language server published none within %s (it may still be analysing; retry).", rel, lsp.DiagnosticsWait)), nil
+		}
+		return mcp.NewToolResultText(fmt.Sprintf("No diagnostics for %s.", rel)), nil
+	}
+
+	cols := s.newFileLines()
+	var out strings.Builder
+	if verbose {
+		fmt.Fprintf(&out, "Found %d diagnostic(s):\n\n", len(diags))
+	}
+	fmt.Fprintf(&out, "**%s** (%d)\n", rel, len(diags))
+	for _, d := range diags {
+		sev := diagnosticSeverity[d.Severity]
+		if sev == "" {
+			sev = "unknown"
+		}
+		src := d.Source
+		if code := strings.Trim(string(d.Code), `"`); code != "" && code != "null" {
+			src = strings.TrimSpace(src + " " + code)
+		}
+		if src != "" {
+			src = " [" + src + "]"
+		}
+		fmt.Fprintf(&out, "  %d:%d %s%s: %s\n", d.Range.Start.Line+1,
+			cols.toByteCol(file, d.Range.Start.Line, d.Range.Start.Character)+1, sev, src, d.Message)
+	}
+	return mcp.NewToolResultText(out.String()), nil
+}
+
+// truncateRunes shortens text to at most n runes without splitting one.
+func truncateRunes(text string, n int) string {
+	if utf8.RuneCountInString(text) <= n {
+		return text
+	}
+	return string([]rune(text)[:n]) + "..."
 }
 
 // formatReferences formats grouped reference locations as a string.
@@ -313,7 +541,11 @@ func (s *Server) readFilePreview(file string, line, contextLines int) string {
 	for i := startLine - 1; i < endLine && i < len(lines); i++ {
 		lineText := lines[i]
 		if len(lineText) > PreviewLineMaxLength {
-			lineText = lineText[:PreviewLineMaxLength] + "..."
+			cut := PreviewLineMaxLength
+			for cut > 0 && !utf8.RuneStart(lineText[cut]) {
+				cut--
+			}
+			lineText = lineText[:cut] + "..."
 		}
 		prefix := "  "
 		if i+1 == line {
