@@ -1,4 +1,4 @@
-base: fix/codebase-audit
+base: main
 gates:
   - "go build ./..."
   - "go vet ./..."
