@@ -322,14 +322,16 @@ func (s *Searcher) buildArgs(req *Request) []string {
 		args = append(args, "--follow")
 	}
 
-	// Include hidden files, but never .git internals.
 	if req.IncludeHidden {
-		args = append(args, "--hidden", "--glob=!.git/")
+		args = append(args, "--hidden")
 	}
 
 	for _, g := range req.Globs {
 		args = append(args, "--glob="+g)
 	}
+
+	// Last glob wins in ripgrep, so the .git exclusion must follow user globs.
+	args = append(args, "--glob=!.git/", "--glob=!**/.git/")
 
 	// Respect .gitignore; --no-require-git applies it outside git repositories too.
 	if s.cfg.RespectGitignore {
@@ -357,7 +359,7 @@ func (s *Searcher) buildArgs(req *Request) []string {
 func (s *Searcher) splitPaths(paths []string) (kept, dropped []string) {
 	for _, p := range paths {
 		abs := s.cfg.ResolvePath(p)
-		if s.cfg.IsPathAllowed(abs) {
+		if s.cfg.IsPathAllowed(abs) && !hasGitComponent(s.displayPath(abs)) {
 			kept = append(kept, abs)
 		} else {
 			dropped = append(dropped, p)
@@ -386,6 +388,17 @@ func (s *Searcher) validatePaths(paths []string) error {
 // then resolves symlinks, rejecting any path that --follow led outside the root.
 func (s *Searcher) resultPathAllowed(p string) bool {
 	return s.cfg.IsPathAllowed(s.cfg.ResolvePath(p))
+}
+
+// hasGitComponent reports whether any path element is .git, ignoring case for
+// case-insensitive filesystems.
+func hasGitComponent(p string) bool {
+	for _, seg := range strings.Split(filepath.ToSlash(p), "/") {
+		if strings.EqualFold(seg, ".git") {
+			return true
+		}
+	}
+	return false
 }
 
 // displayPath cleans a ripgrep path and makes it workspace-relative when it lies under the root.
@@ -473,7 +486,7 @@ loop:
 					// ripgrep with --follow can traverse a symlink whose target lives
 					// outside the root; dropping those matches keeps search from
 					// leaking external file content.
-					if !s.resultPathAllowed(path) {
+					if !s.resultPathAllowed(path) || hasGitComponent(s.displayPath(path)) {
 						lastKept = -1
 						break
 					}

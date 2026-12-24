@@ -187,8 +187,11 @@ func TestBuildArgsFlags(t *testing.T) {
 	if slices.Contains(args, "--no-require-git") || !slices.Contains(args, "--no-ignore") {
 		t.Errorf("RespectGitignore=false args wrong: %v", args)
 	}
-	if slices.Contains(args, "--hidden") || slices.Contains(args, "--glob=!.git/") {
-		t.Errorf("hidden flags present without IncludeHidden: %v", args)
+	if slices.Contains(args, "--hidden") {
+		t.Errorf("--hidden present without IncludeHidden: %v", args)
+	}
+	if !slices.Contains(args, "--glob=!.git/") {
+		t.Errorf(".git exclusion must always be present: %v", args)
 	}
 }
 
@@ -340,5 +343,53 @@ func TestSearchStopsEarly(t *testing.T) {
 	}
 	if res.Results[0].Line != 1 || res.Results[9].Line != 10 {
 		t.Errorf("first page not the first lines: %d..%d", res.Results[0].Line, res.Results[9].Line)
+	}
+}
+
+func TestSearchNeverReturnsGitFiles(t *testing.T) {
+	tests := []struct {
+		name string
+		req  Request
+	}{
+		{"hidden with catch-all glob", Request{IncludeHidden: true, Globs: []string{"**"}}},
+		{"hidden with positive glob", Request{IncludeHidden: true, Globs: []string{".git/**"}}},
+		{"explicit .git path", Request{Paths: []string{".git"}, IncludeHidden: true}},
+		{"explicit .git path no hidden", Request{Paths: []string{".git"}}},
+		{"explicit .git subpath", Request{Paths: []string{".git/config"}}},
+		{"explicit upper-case path", Request{Paths: []string{".GIT"}, IncludeHidden: true}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeFiles(t, root, map[string]string{".git/config": "needle\n", "a.txt": "needle\n"})
+			req := tt.req
+			req.Pattern = "needle"
+			res, err := newRealSearcher(t, root).Search(context.Background(), &req)
+			if err != nil {
+				return
+			}
+			for _, r := range res.Results {
+				if strings.Contains(strings.ToLower(filepath.ToSlash(r.File)), ".git/") {
+					t.Errorf("result from .git: %s", r.File)
+				}
+			}
+		})
+	}
+}
+
+func TestHasGitComponent(t *testing.T) {
+	tests := []struct {
+		in   string
+		want bool
+	}{
+		{".git", true}, {".git/config", true}, {"a/.GIT/x", true}, {"./.Git", true},
+		{"a.git/x", false}, {".github/x", false}, {"a/b.txt", false}, {".gitignore", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.in, func(t *testing.T) {
+			if got := hasGitComponent(tt.in); got != tt.want {
+				t.Errorf("hasGitComponent(%q) = %v, want %v", tt.in, got, tt.want)
+			}
+		})
 	}
 }
