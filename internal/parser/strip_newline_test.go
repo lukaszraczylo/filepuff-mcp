@@ -98,3 +98,54 @@ func TestStripLicenseGoLineCommentAfterBuildTag(t *testing.T) {
 }
 
 func containsStr(s, sub string) bool { return strings.Contains(s, sub) }
+
+func TestStripRegressions(t *testing.T) {
+	tests := []struct {
+		name  string
+		flag  StripFlag
+		lang  protocol.Language
+		src   string
+		want  string
+		wasOK bool
+	}{
+		{"go string with comment markers", StripBlockComments, protocol.LangGo,
+			"x := \"/* keep */\"\ny := `/* raw */`\nz := '*'\n/* gone */\n", "x := \"/* keep */\"\ny := `/* raw */`\nz := '*'\n", true},
+		{"go line comment holding block opener", StripBlockComments, protocol.LangGo,
+			"// see /* here\nfunc f() {}\n// end */\n", "// see /* here\nfunc f() {}\n// end */\n", false},
+		{"rust nested block comment", StripBlockComments, protocol.LangRust,
+			"fn a() {}\n/* outer /* inner */ still */\nfn b() {}\n", "fn a() {}\nfn b() {}\n", true},
+		{"rust string with block opener", StripBlockComments, protocol.LangRust,
+			"let s = \"/* x\";\nfn b() {}\n", "let s = \"/* x\";\nfn b() {}\n", false},
+		{"python keeps non-docstring strings", StripBlockComments, protocol.LangPython,
+			"X = \"\"\"\nsql\n\"\"\"\n\ndef f():\n    \"\"\"doc\"\"\"\n    return 1\n", "X = \"\"\"\nsql\n\"\"\"\n\ndef f():\n    return 1\n", true},
+		{"python module and class docstrings", StripBlockComments, protocol.LangPython,
+			"\"\"\"mod\"\"\"\nimport os\n\nclass A:\n    '''cls'''\n    x = 1\n", "import os\n\nclass A:\n    x = 1\n", true},
+		{"python sole docstring stays", StripBlockComments, protocol.LangPython,
+			"def f():\n    \"\"\"only\"\"\"\n", "def f():\n    \"\"\"only\"\"\"\n", false},
+		{"python parenthesised import", StripImports, protocol.LangPython,
+			"from a import (\n    b,\n    c,\n)\nx = 1\n", "x = 1\n", true},
+		{"python import text inside string", StripImports, protocol.LangPython,
+			"s = \"\"\"\nimport os\nfrom x import y\n\"\"\"\n", "s = \"\"\"\nimport os\nfrom x import y\n\"\"\"\n", false},
+		{"go import text inside raw string", StripImports, protocol.LangGo,
+			"package p\n\nvar s = `\nimport \"x\"\n`\n", "package p\n\nvar s = `\nimport \"x\"\n`\n", false},
+		{"license mentioned in package doc stays", StripLicense, protocol.LangGo,
+			"// Package p is under the MIT license.\npackage p\n", "// Package p is under the MIT license.\npackage p\n", false},
+		{"plain license word not a header", StripLicense, protocol.LangGo,
+			"// License handling helpers.\n\nfunc f() {}\n", "// License handling helpers.\n\nfunc f() {}\n", false},
+		{"licensed under header removed", StripLicense, protocol.LangGo,
+			"// Licensed under the Apache License.\n\npackage p\n", "\npackage p\n", true},
+		{"crlf copyright header", StripLicense, protocol.LangGo,
+			"/* Copyright 2024 */\r\n\r\npackage p\r\n", "package p\r\n", true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := StripContent(tt.src, []StripFlag{tt.flag}, tt.lang)
+			if got.Content != tt.want {
+				t.Errorf("content\n got: %q\nwant: %q", got.Content, tt.want)
+			}
+			if (len(got.Stripped) > 0) != tt.wasOK {
+				t.Errorf("stripped flags = %v, want removed=%v", got.Stripped, tt.wasOK)
+			}
+		})
+	}
+}

@@ -1,9 +1,13 @@
 package parser
 
 import (
+	"context"
+	"slices"
+	"sort"
 	"strings"
 
 	"github.com/lukaszraczylo/mcp-filepuff/pkg/protocol"
+	sitter "github.com/smacker/go-tree-sitter"
 )
 
 // StripFlag names the categories of content to remove.
@@ -60,11 +64,24 @@ func StripContent(content string, flags []StripFlag, lang protocol.Language) Str
 }
 
 // containsLicenseKeyword reports whether lowercased text looks like a license
-// header (contains "copyright", "license", or an SPDX identifier).
+// header: a copyright notice, an SPDX identifier or "licensed under". A bare
+// "license" is not enough because package docs mention it.
 func containsLicenseKeyword(lower string) bool {
 	return strings.Contains(lower, "copyright") ||
-		strings.Contains(lower, "license") ||
+		strings.Contains(lower, "licensed under") ||
 		strings.Contains(lower, "spdx-license-identifier")
+}
+
+// isPackageDoc reports whether comment is a Go package doc: it starts with
+// "Package" and sits directly above the package clause in rest. A copyright
+// header in that position is still a license header.
+func isPackageDoc(comment, rest string) bool {
+	rest = strings.TrimLeft(rest, " \t")
+	if !strings.HasPrefix(rest, "package ") && !strings.HasPrefix(rest, "package\t") {
+		return false
+	}
+	text := strings.TrimLeft(comment, "/* \t\r\n")
+	return strings.HasPrefix(text, "Package ")
 }
 
 // peelLicensePrefix splits off a leading run of lines that must be preserved
@@ -112,7 +129,7 @@ func stripLeadingLicenseComment(s string) (string, bool) {
 		end := strings.Index(trimmed, "*/")
 		if end >= 0 {
 			candidate := trimmed[:end+2]
-			if containsLicenseKeyword(strings.ToLower(candidate)) {
+			if containsLicenseKeyword(strings.ToLower(candidate)) && !isPackageDoc(candidate, trimmed[skipLineTail(trimmed, end+2):]) {
 				rest := trimmed[end+2:]
 				// Consume trailing newline(s)
 				rest = strings.TrimLeft(rest, "\r\n")
@@ -134,7 +151,7 @@ func stripLeadingLicenseComment(s string) (string, bool) {
 			rest = lines[i:]
 			break
 		}
-		if containsLicenseKeyword(strings.ToLower(strings.Join(commentLines, "\n"))) {
+		if containsLicenseKeyword(strings.ToLower(strings.Join(commentLines, "\n"))) && !isPackageDoc(strings.Join(commentLines, "\n"), strings.Join(rest, "\n")) {
 			return strings.Join(rest, "\n"), true
 		}
 	}
@@ -153,7 +170,7 @@ func stripLeadingLicenseComment(s string) (string, bool) {
 			rest = lines[i:]
 			break
 		}
-		if containsLicenseKeyword(strings.ToLower(strings.Join(commentLines, "\n"))) {
+		if containsLicenseKeyword(strings.ToLower(strings.Join(commentLines, "\n"))) && !isPackageDoc(strings.Join(commentLines, "\n"), strings.Join(rest, "\n")) {
 			return strings.Join(rest, "\n"), true
 		}
 	}
@@ -161,170 +178,127 @@ func stripLeadingLicenseComment(s string) (string, bool) {
 	return s, false
 }
 
-// stripImports removes top-of-file import blocks, language-specific.
+// span is a byte range to delete. eatBlank also removes one blank line after it.
+type span struct {
+	start, end int
+	eatBlank   bool
+}
+
+// parseTree parses content with the grammar for lang. It returns nil when the
+// language has no grammar or parsing fails.
+func parseTree(content string, lang protocol.Language) *sitter.Tree {
+	grammar, err := getLanguage(lang)
+	if err != nil {
+		return nil
+	}
+	p := sitter.NewParser()
+	defer p.Close()
+	p.SetLanguage(grammar)
+	tree, err := p.ParseCtx(context.Background(), nil, []byte(content))
+	if err != nil {
+		return nil
+	}
+	return tree
+}
+
+// stripImports removes module-scope import declarations, found through the syntax tree.
 func stripImports(content string, lang protocol.Language) (string, bool) {
+	var isImport func(n *sitter.Node, src []byte) (match, eatBlank bool)
 	switch lang {
 	case protocol.LangGo:
-		return stripGoImports(content)
+		isImport = func(n *sitter.Node, _ []byte) (bool, bool) {
+			return n.Type() == "import_declaration", n.NamedChildCount() > 0 && n.NamedChild(0).Type() == "import_spec_list"
+		}
 	case protocol.LangTypeScript, protocol.LangJavaScript:
-		return stripTSImports(content)
+		isImport = func(n *sitter.Node, src []byte) (bool, bool) {
+			return n.Type() == "import_statement" || isDestructuredRequire(n, src), false
+		}
 	case protocol.LangPython:
-		return stripPythonImports(content)
+		isImport = func(n *sitter.Node, _ []byte) (bool, bool) {
+			switch n.Type() {
+			case "import_statement", "import_from_statement", "future_import_statement":
+				return true, false
+			}
+			return false, false
+		}
 	case protocol.LangRust:
-		return stripRustImports(content)
+		isImport = func(n *sitter.Node, _ []byte) (bool, bool) { return n.Type() == "use_declaration", false }
 	default:
 		return content, false
 	}
-}
 
-// stripGoImports removes Go import(...) or single import "..." declarations.
-func stripGoImports(content string) (string, bool) {
-	lines := strings.Split(content, "\n")
-	var out []string
-	removed := false
-	i := 0
-	for i < len(lines) {
-		trimLine := strings.TrimSpace(lines[i])
-		if strings.HasPrefix(trimLine, "import (") || trimLine == "import (" {
-			// multi-line import block
-			removed = true
-			i++ // skip "import ("
-			for i < len(lines) {
-				if strings.TrimSpace(lines[i]) == ")" {
-					i++ // skip closing ")"
-					break
-				}
-				i++
-			}
-			// skip one blank line after
-			if i < len(lines) && strings.TrimSpace(lines[i]) == "" {
-				i++
-			}
-			continue
-		}
-		// Single import spec in any form: import "path", import `path`,
-		// import alias "path", import _ "path", import . "path".
-		if strings.HasPrefix(trimLine, "import ") &&
-			(strings.Contains(trimLine, `"`) || strings.Contains(trimLine, "`")) {
-			removed = true
-			i++
-			continue
-		}
-		out = append(out, lines[i])
-		i++
-	}
-	if !removed {
+	tree := parseTree(content, lang)
+	if tree == nil {
 		return content, false
 	}
-	return strings.Join(out, "\n"), true
+	defer tree.Close()
+	src := []byte(content)
+	root := tree.RootNode()
+	var spans []span
+	for i := 0; i < int(root.NamedChildCount()); i++ {
+		n := root.NamedChild(i)
+		if match, eat := isImport(n, src); match {
+			spans = append(spans, span{int(n.StartByte()), int(n.EndByte()), eat})
+		}
+	}
+	return removeSpans(content, spans)
 }
 
-// tsImportNeedsContinuation reports whether an import line (known to start an
-// import) continues onto following lines. A multi-line named import opens a
-// brace and only reaches its module specifier ("from '...'") on a later line.
-func tsImportNeedsContinuation(line string) bool {
-	if strings.Contains(line, "from ") || strings.HasSuffix(line, ";") {
+// isDestructuredRequire reports whether n is "const { a } = require('x')".
+func isDestructuredRequire(n *sitter.Node, src []byte) bool {
+	if n.Type() != "lexical_declaration" && n.Type() != "variable_declaration" {
 		return false
 	}
-	// Side-effect import (import '...' / import "...") is single-line.
-	rest := strings.TrimSpace(strings.TrimPrefix(line, "import"))
-	if strings.HasPrefix(rest, "'") || strings.HasPrefix(rest, `"`) {
-		return false
+	for i := 0; i < int(n.NamedChildCount()); i++ {
+		d := n.NamedChild(i)
+		if d.Type() != "variable_declarator" {
+			continue
+		}
+		name, val := d.ChildByFieldName("name"), d.ChildByFieldName("value")
+		if name == nil || val == nil || name.Type() != "object_pattern" || val.Type() != "call_expression" {
+			continue
+		}
+		if fn := val.ChildByFieldName("function"); fn != nil && GetNodeText(fn, src) == "require" {
+			return true
+		}
 	}
-	return true
+	return false
 }
 
-// stripTSImports removes TypeScript/JavaScript "import ... from ..." (including
-// multi-line named imports) and destructured require() lines.
-func stripTSImports(content string) (string, bool) {
-	lines := strings.Split(content, "\n")
-	var out []string
-	removed := false
-	inMulti := false
-	for _, l := range lines {
-		trimLine := strings.TrimSpace(l)
-		if inMulti {
-			removed = true
-			// The module-specifier line ("from '...'") or a statement terminator ends it.
-			if strings.Contains(trimLine, "from ") || strings.HasSuffix(trimLine, ";") {
-				inMulti = false
-			}
-			continue
-		}
-		isImport := strings.HasPrefix(trimLine, "import ") || strings.HasPrefix(trimLine, "import{")
-		isRequire := strings.HasPrefix(trimLine, "const {") && strings.Contains(trimLine, "require(")
-		if isImport || isRequire {
-			removed = true
-			if isImport && tsImportNeedsContinuation(trimLine) {
-				inMulti = true
-			}
-			continue
-		}
-		out = append(out, l)
-	}
-	if !removed {
-		return content, false
-	}
-	return strings.Join(out, "\n"), true
-}
-
-// stripPythonImports removes Python "import ..." and "from ... import ..." lines.
-func stripPythonImports(content string) (string, bool) {
-	lines := strings.Split(content, "\n")
-	var out []string
-	removed := false
-	for _, l := range lines {
-		trimLine := strings.TrimSpace(l)
-		if strings.HasPrefix(trimLine, "import ") || strings.HasPrefix(trimLine, "from ") {
-			removed = true
-			continue
-		}
-		out = append(out, l)
-	}
-	if !removed {
-		return content, false
-	}
-	return strings.Join(out, "\n"), true
-}
-
-// stripRustImports removes Rust "use ..." declarations.
-func stripRustImports(content string) (string, bool) {
-	lines := strings.Split(content, "\n")
-	var out []string
-	removed := false
-	inMulti := false
-	for _, l := range lines {
-		trimLine := strings.TrimSpace(l)
-		if inMulti {
-			// look for semicolon terminating multi-line use
-			if strings.Contains(trimLine, ";") {
-				inMulti = false
-			}
-			removed = true
-			continue
-		}
-		if strings.HasPrefix(trimLine, "use ") {
-			removed = true
-			if !strings.HasSuffix(trimLine, ";") {
-				inMulti = true
-			}
-			continue
-		}
-		out = append(out, l)
-	}
-	if !removed {
-		return content, false
-	}
-	return strings.Join(out, "\n"), true
+// cStyleCommentTypes maps a language to the tree-sitter comment node types.
+var cStyleCommentTypes = map[protocol.Language][]string{
+	protocol.LangGo:         {"comment"},
+	protocol.LangTypeScript: {"comment"},
+	protocol.LangJavaScript: {"comment"},
+	protocol.LangC:          {"comment"},
+	protocol.LangCpp:        {"comment"},
+	protocol.LangRust:       {"block_comment"},
 }
 
 // stripBlockComments removes /* ... */ block comments (Go/TS/C/Rust)
-// and Python triple-quoted docstrings.
+// and Python docstrings.
 func stripBlockComments(content string, lang protocol.Language) (string, bool) {
 	if lang == protocol.LangPython {
 		return stripPythonDocstrings(content)
 	}
-	return stripCStyleBlockComments(content)
+	types, ok := cStyleCommentTypes[lang]
+	if !ok {
+		return stripScannedBlockComments(content)
+	}
+	tree := parseTree(content, lang)
+	if tree == nil {
+		return content, false
+	}
+	defer tree.Close()
+	var spans []span
+	WalkTree(tree.RootNode(), func(n *sitter.Node) bool {
+		if slices.Contains(types, n.Type()) && strings.HasPrefix(content[n.StartByte():], "/*") {
+			spans = append(spans, span{int(n.StartByte()), int(n.EndByte()), false})
+			return false
+		}
+		return true
+	})
+	return removeSpans(content, spans)
 }
 
 // trimTrailingLineWhitespace drops trailing spaces/tabs from out (back to, but not past,
@@ -350,86 +324,109 @@ func skipLineTail(content string, i int) int {
 	return i
 }
 
-// stripCStyleBlockComments removes /* ... */ comments. A comment that occupies a whole
+// removeSpans deletes the sorted, non-overlapping spans. A span that occupies a whole
 // line (only whitespace before it) is removed together with that line's indentation and
-// terminator; an inline comment (code precedes it) is removed in place, leaving the
+// terminator; an inline span (code precedes it) is removed in place, leaving the
 // surrounding line — and crucially its terminator — intact so lines are never merged.
-func stripCStyleBlockComments(content string) (string, bool) {
-	removed := false
-	out := make([]byte, 0, len(content))
-	lineHasNonSpace := false
-	i := 0
-	for i < len(content) {
-		if i+1 < len(content) && content[i] == '/' && content[i+1] == '*' {
-			if end := strings.Index(content[i+2:], "*/"); end >= 0 {
-				removed = true
-				standalone := !lineHasNonSpace
-				i = i + 2 + end + 2 // advance past closing */
-				if standalone {
-					out = trimTrailingLineWhitespace(out)
-					i = skipLineTail(content, i)
-					lineHasNonSpace = false
-				}
-				continue
-			}
-		}
-		c := content[i]
-		switch c {
-		case '\n':
-			lineHasNonSpace = false
-		case ' ', '\t', '\r':
-			// whitespace: does not mark the line as having content
-		default:
-			lineHasNonSpace = true
-		}
-		out = append(out, c)
-		i++
-	}
-	if !removed {
+func removeSpans(content string, spans []span) (string, bool) {
+	if len(spans) == 0 {
 		return content, false
 	}
+	out := make([]byte, 0, len(content))
+	pos := 0
+	for _, sp := range spans {
+		out = append(out, content[pos:sp.start]...)
+		end := sp.end
+		if lineIsBlank(out) {
+			out = trimTrailingLineWhitespace(out)
+			end = skipLineTail(content, end)
+			if next := skipLineTail(content, end); sp.eatBlank && next > end && strings.TrimSpace(content[end:next]) == "" {
+				end = next
+			}
+		}
+		pos = end
+	}
+	out = append(out, content[pos:]...)
 	return string(out), true
 }
 
-// stripPythonDocstrings removes triple-quoted strings (""" and ”'). As with block
-// comments, a standalone docstring line is removed along with its indentation and
-// terminator, while an inline triple-quoted string leaves its line's terminator intact.
-func stripPythonDocstrings(content string) (string, bool) {
-	removed := false
-	out := make([]byte, 0, len(content))
-	lineHasNonSpace := false
-	i := 0
-	for i < len(content) {
-		if i+2 < len(content) {
-			triple := content[i : i+3]
-			if triple == `"""` || triple == `'''` {
-				if end := strings.Index(content[i+3:], triple); end >= 0 {
-					removed = true
-					standalone := !lineHasNonSpace
-					i = i + 3 + end + 3
-					if standalone {
-						out = trimTrailingLineWhitespace(out)
-						i = skipLineTail(content, i)
-						lineHasNonSpace = false
-					}
-					continue
-				}
+// lineIsBlank reports whether out has only spaces, tabs or CR since its last newline.
+func lineIsBlank(out []byte) bool {
+	for i := len(out) - 1; i >= 0 && out[i] != '\n'; i-- {
+		if out[i] != ' ' && out[i] != '\t' && out[i] != '\r' {
+			return false
+		}
+	}
+	return true
+}
+
+// stripScannedBlockComments removes /* ... */ comments in languages without a
+// grammar here. It cannot see string literals, so it is only a fallback.
+func stripScannedBlockComments(content string) (string, bool) {
+	var spans []span
+	for i := 0; i+1 < len(content); {
+		if content[i] == '/' && content[i+1] == '*' {
+			if end := strings.Index(content[i+2:], "*/"); end >= 0 {
+				spans = append(spans, span{i, i + 2 + end + 2, false})
+				i += 2 + end + 2
+				continue
 			}
 		}
-		c := content[i]
-		switch c {
-		case '\n':
-			lineHasNonSpace = false
-		case ' ', '\t', '\r':
-			// whitespace: does not mark the line as having content
-		default:
-			lineHasNonSpace = true
-		}
-		out = append(out, c)
 		i++
 	}
-	if !removed {
+	return removeSpans(content, spans)
+}
+
+// stripPythonDocstrings removes real docstrings: the first statement of a
+// module, class or function body when it is a string literal. A docstring that is
+// the only statement stays, because removing it would leave an empty body.
+func stripPythonDocstrings(content string) (string, bool) {
+	tree := parseTree(content, protocol.LangPython)
+	if tree == nil {
 		return content, false
 	}
-	return string(out), true
+	defer tree.Close()
+	var spans []span
+	WalkTree(tree.RootNode(), func(n *sitter.Node) bool {
+		var body *sitter.Node
+		switch n.Type() {
+		case "module":
+			body = n
+		case "class_definition", "function_definition":
+			body = n.ChildByFieldName("body")
+		default:
+			return true
+		}
+		if sp, ok := docstringSpan(body); ok {
+			spans = append(spans, sp)
+		}
+		return true
+	})
+	sort.Slice(spans, func(i, j int) bool { return spans[i].start < spans[j].start })
+	return removeSpans(content, spans)
+}
+
+func docstringSpan(body *sitter.Node) (span, bool) {
+	if body == nil || body.NamedChildCount() < 2 {
+		return span{}, false
+	}
+	var first *sitter.Node
+	count := 0
+	for i := 0; i < int(body.NamedChildCount()); i++ {
+		c := body.NamedChild(i)
+		if c.Type() == "comment" {
+			continue
+		}
+		if first == nil {
+			first = c
+		}
+		count++
+	}
+	if first == nil || count < 2 || first.Type() != "expression_statement" || first.NamedChildCount() != 1 {
+		return span{}, false
+	}
+	if str := first.NamedChild(0); str.Type() == "string" {
+		return span{int(str.StartByte()), int(str.EndByte()), false}, true
+	}
+	return span{}, false
 }
