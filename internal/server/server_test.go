@@ -824,6 +824,7 @@ func TestToolParams(t *testing.T) {
 		typ         string
 	}{
 		{"edit_apply", "expected_hash", "string"},
+		{"edit_apply", "format", "boolean"},
 		{"ast_query", "in_file", "string"},
 		{"ast_query", "not_in_file", "string"},
 		{"ast_query", "max_results", "number"},

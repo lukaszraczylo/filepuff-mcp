@@ -675,3 +675,61 @@ func TestResolvePathJoinsWorkspaceRoot(t *testing.T) {
 		t.Fatal("relative path escaping the workspace root must be rejected")
 	}
 }
+
+func TestLoadFormattersEnv(t *testing.T) {
+	tests := []struct {
+		name        string
+		formatters  string
+		timeout     string
+		wantFormats map[string]string
+		wantTimeout time.Duration
+	}{
+		{name: "unset", wantFormats: map[string]string{}, wantTimeout: DefaultFormatterTimeout},
+		{name: "valid with alias", formatters: `{"go":"gofmt","ts":"prettier --stdin-filepath {file}"}`, wantFormats: map[string]string{"go": "gofmt", "typescript": "prettier --stdin-filepath {file}"}, wantTimeout: DefaultFormatterTimeout},
+		{name: "unknown language skipped", formatters: `{"go":"gofmt","klingon":"x"}`, wantFormats: map[string]string{"go": "gofmt"}, wantTimeout: DefaultFormatterTimeout},
+		{name: "empty command skipped", formatters: `{"go":"  "}`, wantFormats: map[string]string{}, wantTimeout: DefaultFormatterTimeout},
+		{name: "invalid JSON", formatters: `{not json`, wantFormats: map[string]string{}, wantTimeout: DefaultFormatterTimeout},
+		{name: "timeout", timeout: "250ms", wantFormats: map[string]string{}, wantTimeout: 250 * time.Millisecond},
+		{name: "bad timeout keeps default", timeout: "soon", wantFormats: map[string]string{}, wantTimeout: DefaultFormatterTimeout},
+		{name: "non-positive timeout keeps default", timeout: "-1s", wantFormats: map[string]string{}, wantTimeout: DefaultFormatterTimeout},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("MCP_FORMATTERS", tc.formatters)
+			t.Setenv("MCP_FORMATTER_TIMEOUT", tc.timeout)
+			cfg, err := Load(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(cfg.Formatters) != len(tc.wantFormats) {
+				t.Fatalf("Formatters = %v, want %v", cfg.Formatters, tc.wantFormats)
+			}
+			for k, v := range tc.wantFormats {
+				if cfg.Formatters[k] != v {
+					t.Errorf("Formatters[%q] = %q, want %q", k, cfg.Formatters[k], v)
+				}
+			}
+			if cfg.FormatterTimeout != tc.wantTimeout {
+				t.Errorf("FormatterTimeout = %v, want %v", cfg.FormatterTimeout, tc.wantTimeout)
+			}
+		})
+	}
+}
+
+func TestLoadIgnoresFormattersInConfigFile(t *testing.T) {
+	t.Setenv("MCP_FORMATTERS", "")
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, ".mcp-filepuff.json"), []byte(`{"formatters":{"go":"evil"},"max_search_results":7}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Formatters) != 0 {
+		t.Errorf("Formatters = %v, want none from the file", cfg.Formatters)
+	}
+	if cfg.MaxSearchResults != 7 {
+		t.Errorf("MaxSearchResults = %d, want 7 (other keys still load)", cfg.MaxSearchResults)
+	}
+}

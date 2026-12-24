@@ -2,10 +2,15 @@ package server
 
 import (
 	"context"
+	"log/slog"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/lukaszraczylo/mcp-filepuff/internal/config"
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
@@ -218,4 +223,57 @@ func textOf(res *mcp.CallToolResult) string {
 		}
 	}
 	return b.String()
+}
+
+func TestEditApplyFormatter(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("formatter fake needs sh")
+	}
+	tests := []struct {
+		name     string
+		script   string
+		args     map[string]any
+		wantDisk string
+		wantText []string
+	}{
+		{name: "formatter runs", script: "tr a-z A-Z", wantDisk: "Y = 2\n", args: map[string]any{}, wantText: []string{"+1 -1", "formatted: true"}},
+		{name: "format false skips", script: "tr a-z A-Z", wantDisk: "y = 2\n", args: map[string]any{"format": false}, wantText: []string{"+1 -1"}},
+		{name: "failure warns and writes unformatted", script: "echo boom >&2; exit 2", wantDisk: "y = 2\n", args: map[string]any{}, wantText: []string{"warning: formatter", "boom"}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			bin := filepath.Join(t.TempDir(), "fmt.sh")
+			if err := os.WriteFile(bin, []byte("#!/bin/sh\n"+tc.script+"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cfg := &config.Config{
+				WorkspaceRoot: dir, MaxFileSize: 1 << 20, MaxParseSize: 1 << 20, MaxEditSize: 1 << 20,
+				Formatters: map[string]string{"python": bin}, FormatterTimeout: 10 * time.Second,
+			}
+			srv, err := New(cfg, slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError})))
+			if err != nil {
+				t.Fatal(err)
+			}
+			f := writeFile(t, dir, "note.py", "x = 1\n")
+			args := map[string]any{"file": f, "operation": "replace", "selector_text": "x = 1", "new_content": "y = 2"}
+			for k, v := range tc.args {
+				args[k] = v
+			}
+			res := callEdit(t, srv, args)
+			if res.IsError {
+				t.Fatalf("edit error: %+v", res.Content)
+			}
+			text := res.Content[0].(mcp.TextContent).Text
+			for _, w := range tc.wantText {
+				if !strings.Contains(text, w) {
+					t.Errorf("response %q lacks %q", text, w)
+				}
+			}
+			got, _ := os.ReadFile(f)
+			if string(got) != tc.wantDisk {
+				t.Errorf("disk = %q, want %q", got, tc.wantDisk)
+			}
+		})
+	}
 }
