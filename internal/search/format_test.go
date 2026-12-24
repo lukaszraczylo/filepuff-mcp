@@ -1,6 +1,7 @@
 package search
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -127,5 +128,19 @@ func TestFormatResultsNoMatchesVerbose(t *testing.T) {
 	out := s.FormatResults(sr)
 	if out != "No matches found." {
 		t.Errorf("expected 'No matches found.', got: %s", out)
+	}
+}
+
+func TestFormatResultsRelativeFileUsesWorkspaceRoot(t *testing.T) {
+	s := newTestSearcher(t)
+	sub := filepath.Join(s.cfg.WorkspaceRoot, "sub")
+	if err := os.Mkdir(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(sub)
+	sr := &SearchResults{Results: []Result{{File: "foo.go", Line: 3, MatchText: "x"}}}
+	got := s.FormatResultsWithOptions(sr, FormatOptions{})
+	if !strings.Contains(got, "**foo.go**") || strings.Contains(got, "sub/foo.go") {
+		t.Errorf("relative file must resolve against the workspace root, not the cwd, got %q", got)
 	}
 }

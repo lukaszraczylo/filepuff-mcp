@@ -623,10 +623,8 @@ func (s *Searcher) FormatResultsWithOptions(results *SearchResults, opts FormatO
 	for _, file := range fileOrder {
 		// Make path relative to workspace root if possible
 		relPath := file
-		if absPath, err := filepath.Abs(file); err == nil {
-			if rel, err := filepath.Rel(s.cfg.WorkspaceRoot, absPath); err == nil && !strings.HasPrefix(rel, "..") {
-				relPath = rel
-			}
+		if rel, err := filepath.Rel(s.cfg.WorkspaceRoot, s.cfg.ResolvePath(file)); err == nil && !strings.HasPrefix(rel, "..") {
+			relPath = rel
 		}
 
 		fmt.Fprintf(&sb, "**%s**\n", relPath)

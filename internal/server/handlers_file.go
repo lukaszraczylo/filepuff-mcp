@@ -69,6 +69,7 @@ func (s *Server) handleFileSearch(ctx context.Context, request mcp.CallToolReque
 
 	paths := request.GetStringSlice("paths", nil)
 	fileTypes := request.GetStringSlice("file_types", nil)
+	globs := request.GetStringSlice("globs", nil)
 	ignoreCase := request.GetBool("ignore_case", false)
 	regex := request.GetBool("regex", true)
 	contextLines := request.GetInt("context_lines", 0)
@@ -96,6 +97,7 @@ func (s *Server) handleFileSearch(ctx context.Context, request mcp.CallToolReque
 		"pattern":        pattern,
 		"paths":          strings.Join(paths, "\x00"),
 		"file_types":     strings.Join(fileTypes, "\x00"),
+		"globs":          strings.Join(globs, "\x00"),
 		"ignore_case":    strconv.FormatBool(ignoreCase),
 		"regex":          strconv.FormatBool(regex),
 		"context_lines":  strconv.Itoa(contextLines),
@@ -128,6 +130,7 @@ func (s *Server) handleFileSearch(ctx context.Context, request mcp.CallToolReque
 		Pattern:       pattern,
 		Paths:         paths,
 		FileTypes:     fileTypes,
+		Globs:         globs,
 		IgnoreCase:    ignoreCase,
 		Regex:         regex,
 		ContextLines:  contextLines,
@@ -182,7 +185,12 @@ func (s *Server) handleFileSearch(ctx context.Context, request mcp.CallToolReque
 		CursorLine: cursorLine,
 		Verbose:    verbose,
 	}
-	output := s.searcher.FormatResultsWithOptions(results, opts)
+	var out strings.Builder
+	for _, w := range results.Warnings {
+		fmt.Fprintf(&out, "[warning: %s]\n", w)
+	}
+	out.WriteString(s.searcher.FormatResultsWithOptions(results, opts))
+	output := out.String()
 	return mcp.NewToolResultText(output), nil
 }
 

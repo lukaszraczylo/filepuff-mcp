@@ -1179,3 +1179,57 @@ func TestReadResourceBinaryTooLargeAndCancelled(t *testing.T) {
 		t.Error("cancelled ctx should error")
 	}
 }
+
+func TestFileSearchGlobs(t *testing.T) {
+	dir := t.TempDir()
+	for name, body := range map[string]string{"a.go": "needle\n", "a_test.go": "needle\n", "b.txt": "needle\n"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv := newTestServer(t, dir)
+	if srv.searcher == nil {
+		t.Skip("ripgrep not installed")
+	}
+	srv.cfg.SearchTimeout = 10 * time.Second
+	tests := []struct {
+		name    string
+		globs   []interface{}
+		want    []string
+		notWant []string
+		isErr   bool
+	}{
+		{"include", []interface{}{"*.go"}, []string{"a.go", "a_test.go"}, []string{"b.txt"}, false},
+		{"exclude", []interface{}{"*.go", "!*_test.go"}, []string{"a.go"}, []string{"a_test.go", "b.txt"}, false},
+		{"warning shown", nil, []string{"[warning: ignored paths outside the workspace root"}, nil, false},
+		{"dotdot rejected", []interface{}{"../*.go"}, []string{".."}, nil, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := mcp.CallToolRequest{}
+			args := map[string]interface{}{"pattern": "needle", "globs": tt.globs}
+			if tt.name == "warning shown" {
+				args["paths"] = []interface{}{dir, "/etc"}
+			}
+			req.Params.Arguments = args
+			res, err := srv.handleFileSearch(context.Background(), req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			text := res.Content[0].(mcp.TextContent).Text
+			if res.IsError != tt.isErr {
+				t.Fatalf("isErr=%v want %v: %q", res.IsError, tt.isErr, text)
+			}
+			for _, w := range tt.want {
+				if !strings.Contains(text, w) {
+					t.Errorf("missing %q in %q", w, text)
+				}
+			}
+			for _, w := range tt.notWant {
+				if strings.Contains(text, w) {
+					t.Errorf("unexpected %q in %q", w, text)
+				}
+			}
+		})
+	}
+}
