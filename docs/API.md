@@ -42,7 +42,7 @@ Search for text patterns in files using ripgrep. Supports regex patterns, file t
 | `file_types` | `array[string]` | No | File types to search (e.g., ['go', 'ts', 'py']) |
 | `globs` | `array[string]` | No | ripgrep --glob filters (e.g., ['*.go', '!*_test.go']). A leading '!' excludes. Absolute paths and '..' are rejected. |
 | `ignore_case` | `boolean` | No | Case insensitive search |
-| `include_hidden` | `boolean` | No | Search hidden files and directories (dotfiles like .github/). .git is never searched. Default: false. |
+| `include_hidden` | `boolean` | No | Search hidden files and directories (dotfiles like .github/). .git is never searched, in any letter case. Default: false. |
 | `regex` | `boolean` | No | Treat pattern as regex (default: true) |
 | `context_lines` | `number` | No | Number of context lines around matches (default: 0) |
 | `max_results` | `number` | No | Maximum number of results to return, used as the page size (default: the max_search_results config value, 50) |
@@ -69,6 +69,8 @@ Search for text patterns in files using ripgrep. Supports regex patterns, file t
 - Registered only when ripgrep (rg) is found in PATH
 - Respects .gitignore by default
 - Non-fatal problems are printed as [warning: ...] lines at the top of the output
+- Stops after 10000 matches. The total is then a lower bound, later pages can differ, and a warning says so
+- Relative paths resolve against the workspace root
 
 ---
 
@@ -293,7 +295,9 @@ Apply an edit to a file, or create a new file. Uses AST-aware editing for code f
 - A selector that matches several places is an error unless selector_index is set
 - new_content is limited by max_edit_size (default 100 KB) and the target file by max_file_size (default 10 MB)
 - Writes to .git and .mcp-filepuff.json are denied
-- Preserves file permissions and writes atomically
+- Preserves file permissions and writes atomically (temporary file, then rename). Files with several hard links, or in a directory that does not allow a temporary file, are written in place. Extended attributes and ACLs can be lost on the atomic path
+- create refuses content that has syntax errors, for files with a known language
+- Paths outside the workspace root are allowed in a sibling git worktree or the main tree (allow_worktrees), never inside a .git directory
 - File locking prevents concurrent edits of the same file
 
 ---

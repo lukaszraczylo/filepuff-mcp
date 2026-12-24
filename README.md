@@ -209,9 +209,13 @@ Precedence, highest first: CLI flags, environment variables, config file, defaul
    ```
    Durations in the file are integer nanoseconds. Sizes are bytes. `max_file_size`, `max_parse_size` and `max_edit_size` are capped at 100 MB and `max_search_results` at 100000. `workspace_root` in the file is ignored. The file is untrusted input: it can set `allow_worktrees` and `follow_symlinks` to `false` but never to `true`. The `formatters` key is accepted but has no effect.
 
+#### Relative paths
+
+A relative path in any tool resolves against the workspace root, not the server's working directory.
+
 #### Worktrees
 
-With `allow_worktrees` on, a path outside the workspace root is allowed only when it lies in the main working tree or a linked worktree of the git repository whose top level is the workspace root. A workspace that is only a subdirectory of a repository gains nothing. The server checks that each worktree entry in the repository points back at its own `.git` file, so a forged `.git` file does not widen access.
+With `allow_worktrees` on, a path outside the workspace root is allowed only when it lies in the main working tree or a linked worktree of the git repository whose top level is the workspace root. The allowance covers writes as well as reads, so `edit_apply` can change files in a sibling worktree or the main tree, but never inside a `.git` directory. A workspace that is only a subdirectory of a repository gains nothing. The server checks that each worktree entry in the repository points back at its own `.git` file, so a forged `.git` file does not widen access.
 
 #### Protected paths
 
@@ -299,7 +303,7 @@ Search for text patterns in files using ripgrep.
 - `file_types`: File types to search (e.g., ["go", "ts", "py"])
 - `globs`: ripgrep `--glob` filters (e.g., ["*.go", "!*_test.go"]). A leading `!` excludes. Absolute paths and `..` are rejected.
 - `ignore_case`: Case insensitive search
-- `include_hidden`: Search hidden files and directories (default: false). `.git` is never searched.
+- `include_hidden`: Search hidden files and directories (default: false). `.git` is never searched, whatever the case of its name or the globs.
 - `regex`: Treat pattern as regex (default: true)
 - `context_lines`: Number of context lines around matches (default: 0)
 - `max_results`: Page size (default: the `max_search_results` config value, 50)
@@ -307,7 +311,7 @@ Search for text patterns in files using ripgrep.
 - `cursor`: Pagination cursor from a truncated response
 - `verbose`: Emit a "Found N matches in M files:" preamble (default: false)
 
-Non-fatal problems appear as `[warning: ...]` lines at the top of the output.
+Non-fatal problems appear as `[warning: ...]` lines at the top of the output. file_search stops after 10000 matches. The total is then a lower bound, later pages can differ, and a warning says so.
 
 ---
 
@@ -441,7 +445,7 @@ Apply an edit to a file, or create a new one. Uses AST-aware editing for code fi
 - `expected_hash`: Etag from `file_read` (at least 8 hex chars). If the file differs, the edit aborts with `file changed on disk`.
 - `response`: `count` (default, e.g. `+3 -1`), `diff` or `none`
 
-`create` writes `new_content` to a new file, creates missing parent directories, fails if the path exists and needs no selector. Writes to `.git` and `.mcp-filepuff.json` are denied.
+`create` writes `new_content` to a new file, creates missing parent directories, fails if the path exists and needs no selector. For a file with a known language, `create` refuses content that has syntax errors. Writes to `.git` and `.mcp-filepuff.json` are denied.
 
 **AST-mode selectors** (for code files):
 - `selector_kind`: Node type to match (e.g., function_declaration)
@@ -648,7 +652,9 @@ sequenceDiagram
 
 #### Edit Operation Flow
 
-The edit engine uses atomic writes and validation to ensure safe file modifications:
+The edit engine uses atomic writes and validation to ensure safe file modifications. An edit writes a temporary file in the target directory and renames it over the target. If the file has several hard links, or the directory does not allow a temporary file, the engine writes the file in place instead. Extended attributes and ACLs can be lost on the atomic path.
+
+
 
 ```mermaid
 sequenceDiagram

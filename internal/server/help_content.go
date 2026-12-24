@@ -58,8 +58,9 @@ const helpFileSearch = "# file_search — flags and examples\n\n" +
 	"| `file_types` | Restrict to file extensions, e.g. `[\"go\", \"ts\"]`. |\n" +
 	"| `paths` | Paths to search in (defaults to workspace root). Paths outside the workspace root are dropped with a warning. |\n" +
 	"| `globs` | ripgrep `--glob` filters, e.g. `[\"*.go\", \"!*_test.go\"]`. A leading `!` excludes. Absolute paths and `..` are rejected. |\n" +
-	"| `include_hidden=true` | Search hidden files and directories (dotfiles). `.git` is never searched. Default: false. |\n\n" +
+	"| `include_hidden=true` | Search hidden files and directories (dotfiles). `.git` is never searched, in any letter case. Default: false. |\n\n" +
 	"Non-fatal problems print as `[warning: ...]` lines at the top of the output, for example dropped paths, ripgrep read errors, or a search stopped at its match cap.\n\n" +
+	"The search stops after 10000 matches. The total is then a lower bound and later pages can differ. Relative paths resolve against the workspace root.\n\n" +
 	"## Examples\n\n" +
 	"```json\n" +
 	"// Search for error-returning functions in Go files\n" +
@@ -182,7 +183,8 @@ const helpEditApply = "# edit_apply — flags and examples\n\n" +
 	"For code files (Go, TypeScript, JavaScript, Python, C, C++, Rust) syntax is validated before writing — the edit is rejected if it adds syntax errors compared with the original file.\n\n" +
 	"## Operations\n\n" +
 	"`replace`, `insert_before`, `insert_after`, `delete` and `create`. `create` writes `new_content` to a new file, creates missing parent directories, " +
-	"fails if the path already exists and needs no selector.\n\n" +
+	"fails if the path already exists and needs no selector. For a file with a known language, `create` refuses content that has syntax errors.\n\n" +
+	"Writes are atomic: a temporary file in the target directory, then a rename. Files with several hard links, or in a directory that does not allow a temporary file, are written in place. Extended attributes and ACLs can be lost on the atomic path. Paths in a sibling git worktree or the main tree are writable when `allow_worktrees` is on, but never inside a `.git` directory.\n\n" +
 	"## Guards\n\n" +
 	"- `expected_hash`: etag from `file_read` (at least 8 hex chars). If the file differs, the edit aborts with `file changed on disk`.\n" +
 	"- Writes to `.git` and `.mcp-filepuff.json` are denied.\n" +
