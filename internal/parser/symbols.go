@@ -869,23 +869,6 @@ func extractElixirFunction(n *sitter.Node, content []byte, filename string, isPr
 		}
 	case "identifier":
 		funcName = GetNodeText(funcDef, content)
-	case "binary_operator":
-		// Guard clause: def func_name(args) when guard do ... end
-		// The left side contains the actual function call
-		WalkTree(funcDef, func(node *sitter.Node) bool {
-			if node.Type() == "call" && node.NamedChildCount() >= 1 {
-				nameNode := node.NamedChild(0)
-				if nameNode != nil && nameNode.Type() == "identifier" {
-					funcName = GetNodeText(nameNode, content)
-					return false
-				}
-			}
-			if node.Type() == "identifier" && funcName == "" {
-				funcName = GetNodeText(node, content)
-				return false
-			}
-			return true
-		})
 	}
 
 	if funcName == "" {
