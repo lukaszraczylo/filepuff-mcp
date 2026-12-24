@@ -252,7 +252,7 @@ func TestExtractPythonDocComment(t *testing.T) {
     return x + y
 `,
 			nodeKind:  "function_definition",
-			wantText:  "Calculate the sum of two numbers.\n\n    Args:\n        x: First number\n        y: Second number\n\n    Returns:\n        The sum of x and y",
+			wantText:  "Calculate the sum of two numbers.\n\nArgs:\n    x: First number\n    y: Second number\n\nReturns:\n    The sum of x and y",
 			wantStyle: CommentStyleDocstring,
 		},
 		{
@@ -628,6 +628,58 @@ func TestCleanBlockComment(t *testing.T) {
 			got := cleanBlockComment(tt.input)
 			if got != tt.want {
 				t.Errorf("got %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func docFor(t *testing.T, filename, code, kind string, lang protocol.Language) *DocComment {
+	t.Helper()
+	r := NewRegistry()
+	defer r.Close()
+	res, err := r.Parse(context.Background(), filename, []byte(code))
+	if err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	node := findNodeByKind(res.Tree.RootNode(), kind)
+	if node == nil {
+		t.Fatalf("no node %s", kind)
+	}
+	return ExtractDocComment(node, []byte(code), lang)
+}
+
+func TestDocExtractRegressions(t *testing.T) {
+	tests := []struct {
+		name     string
+		file     string
+		code     string
+		kind     string
+		lang     protocol.Language
+		wantText string // "" means no doc
+	}{
+		{"ts export function", "a.ts", "/** Adds. */\nexport function add() {}\n", "function_declaration", protocol.LangTypeScript, "Adds."},
+		{"ts export class", "a.ts", "// Thing\nexport class A {}\n", "class_declaration", protocol.LangTypeScript, "Thing"},
+		{"python decorated", "a.py", "# Handler\n@app.route('/')\ndef home():\n    pass\n", "function_definition", protocol.LangPython, "Handler"},
+		{"go directive skipped", "a.go", "package p\n\n// Run does it.\n//go:noinline\nfunc Run() {}\n", "function_declaration", protocol.LangGo, "Run does it."},
+		{"go directive only", "a.go", "package p\n\n//go:generate foo\nfunc Run() {}\n", "function_declaration", protocol.LangGo, ""},
+		{"go grouped spec preferred", "a.go", "package p\n\n// Group.\ntype (\n\t// A is a.\n\tA int\n\tB int\n)\n", "type_declaration", protocol.LangGo, "A is a."},
+		{"go trailing comment not doc", "a.go", "package p\n\nvar x = 1 // about x\nfunc F() {}\n", "function_declaration", protocol.LangGo, ""},
+		{"ts trailing comment not doc", "a.ts", "const x = 1; // about x\nfunction f() {}\n", "function_declaration", protocol.LangTypeScript, ""},
+		{"rust through attribute", "a.rs", "/// Docs.\n#[derive(Debug)]\nstruct S;\n", "struct_item", protocol.LangRust, "Docs."},
+		{"rust block doc", "a.rs", "/** Block docs. */\nfn f() {}\n", "function_item", protocol.LangRust, "Block docs."},
+		{"rust inner doc excluded", "a.rs", "//! crate\nfn f() {}\n", "function_item", protocol.LangRust, ""},
+		{"rust quad slash excluded", "a.rs", "//// not doc\nfn f() {}\n", "function_item", protocol.LangRust, ""},
+		{"python docstring dedent", "a.py", "def f():\n    \"\"\"Sum.\n\n    More.\n      Indented.\n    \"\"\"\n", "function_definition", protocol.LangPython, "Sum.\n\nMore.\n  Indented."},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			doc := docFor(t, tt.file, tt.code, tt.kind, tt.lang)
+			got := ""
+			if doc != nil {
+				got = doc.Text
+			}
+			if got != tt.wantText {
+				t.Errorf("got %q want %q", got, tt.wantText)
 			}
 		})
 	}

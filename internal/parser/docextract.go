@@ -3,6 +3,7 @@ package parser
 
 import (
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -56,10 +57,38 @@ func ExtractDocComment(n *sitter.Node, content []byte, lang protocol.Language) *
 	}
 }
 
+// goDirectiveRe matches Go tool directives such as //go:generate, which are not docs.
+var goDirectiveRe = regexp.MustCompile(`^//[a-z0-9]+:[a-z0-9]`)
+
+// firstGoSpec returns the first spec of a grouped declaration, so a comment
+// above the spec wins over the one above the "type (" group.
+func firstGoSpec(n *sitter.Node) *sitter.Node {
+	switch n.Type() {
+	case "type_declaration", "const_declaration", "var_declaration":
+	default:
+		return nil
+	}
+	for i := 0; i < int(n.NamedChildCount()); i++ {
+		switch c := n.NamedChild(i); c.Type() {
+		case "type_spec", "const_spec", "var_spec", "type_alias":
+			return c
+		}
+	}
+	return nil
+}
+
 // extractGoDocComment extracts Go documentation comments.
 // Go uses // or /* */ comments immediately preceding a declaration.
 func extractGoDocComment(n *sitter.Node, content []byte) *DocComment {
 	comments := collectPrecedingComments(n, content, []string{"comment"})
+	if spec := firstGoSpec(n); spec != nil {
+		if own := collectPrecedingComments(spec, content, []string{"comment"}); len(own) > 0 {
+			comments = own
+		}
+	}
+	comments = slices.DeleteFunc(comments, func(c *sitter.Node) bool {
+		return goDirectiveRe.MatchString(GetNodeText(c, content))
+	})
 	if len(comments) == 0 {
 		return nil
 	}
@@ -303,35 +332,60 @@ func extractCDocComment(n *sitter.Node, content []byte) *DocComment {
 
 // collectPrecedingComments collects all comment nodes immediately before a node.
 func collectPrecedingComments(n *sitter.Node, _ []byte, commentTypes []string) []*sitter.Node {
+	return collectPreceding(n, commentTypes, nil)
+}
+
+// docAnchor returns the node whose preceding siblings hold the doc comment. A
+// declaration wrapped by export_statement or decorated_definition is documented
+// above the wrapper, not above the declaration itself.
+func docAnchor(n *sitter.Node) *sitter.Node {
+	if p := n.Parent(); p != nil {
+		switch p.Type() {
+		case "export_statement", "decorated_definition":
+			return p
+		}
+	}
+	return n
+}
+
+// collectPreceding walks back over sibling comments directly above n. Nodes of
+// a skipTypes type (for example Rust attributes) are passed over. A comment that
+// trails code on its own line belongs to that code and ends the walk.
+func collectPreceding(n *sitter.Node, commentTypes, skipTypes []string) []*sitter.Node {
+	n = docAnchor(n)
 	var comments []*sitter.Node
 
-	// Walk backwards through siblings
 	prev := n.PrevSibling()
-	lastCommentLine := int(n.StartPoint().Row)
+	lastLine := int(n.StartPoint().Row)
 
 	for prev != nil {
-		isComment := false
 		nodeType := prev.Type()
-		for _, ct := range commentTypes {
-			if nodeType == ct {
-				isComment = true
+		if slices.Contains(skipTypes, nodeType) {
+			if lastLine-int(prev.EndPoint().Row) > 1 {
 				break
 			}
+			lastLine = int(prev.StartPoint().Row)
+			prev = prev.PrevSibling()
+			continue
 		}
-
-		if !isComment {
+		if !slices.Contains(commentTypes, nodeType) {
 			break
 		}
-
-		commentEndLine := int(prev.EndPoint().Row)
-
-		// Check if there's a blank line gap
-		if lastCommentLine-commentEndLine > 1 {
+		if lastLine-int(prev.EndPoint().Row) > 1 {
+			break
+		}
+		before := prev.PrevSibling()
+		for before != nil && !before.IsNamed() {
+			before = before.PrevSibling()
+		}
+		if before != nil &&
+			!slices.Contains(commentTypes, before.Type()) &&
+			int(before.EndPoint().Row) == int(prev.StartPoint().Row) {
 			break
 		}
 
 		comments = append([]*sitter.Node{prev}, comments...)
-		lastCommentLine = int(prev.StartPoint().Row)
+		lastLine = int(prev.StartPoint().Row)
 		prev = prev.PrevSibling()
 	}
 
@@ -546,32 +600,50 @@ func FormatDocComment(doc *DocComment) string {
 	return strings.TrimSpace(sb.String())
 }
 
-// cleanPythonDocstring cleans a Python docstring.
+// cleanPythonDocstring strips the string prefix and quotes and dedents the
+// continuation lines like inspect.cleandoc.
 func cleanPythonDocstring(doc string) string {
 	doc = strings.TrimSpace(doc)
+	doc = strings.TrimLeft(doc, "rRuUbBfF")
+	for _, q := range []string{`"""`, `'''`, `"`, `'`} {
+		if len(doc) >= 2*len(q) && strings.HasPrefix(doc, q) && strings.HasSuffix(doc, q) {
+			doc = doc[len(q) : len(doc)-len(q)]
+			break
+		}
+	}
+	return dedentDocstring(doc)
+}
 
-	// Remove triple quotes
-	doc = strings.TrimPrefix(doc, `"""`)
-	doc = strings.TrimSuffix(doc, `"""`)
-	doc = strings.TrimPrefix(doc, `'''`)
-	doc = strings.TrimSuffix(doc, `'''`)
-
-	return strings.TrimSpace(doc)
+func dedentDocstring(doc string) string {
+	lines := strings.Split(strings.ReplaceAll(doc, "\r\n", "\n"), "\n")
+	margin := -1
+	for _, l := range lines[1:] {
+		trimmed := strings.TrimLeft(l, " \t")
+		if trimmed == "" {
+			continue
+		}
+		if ind := len(l) - len(trimmed); margin < 0 || ind < margin {
+			margin = ind
+		}
+	}
+	lines[0] = strings.TrimLeft(lines[0], " \t")
+	for i := 1; i < len(lines) && margin > 0; i++ {
+		if len(lines[i]) >= margin {
+			lines[i] = lines[i][margin:]
+		} else {
+			lines[i] = strings.TrimLeft(lines[i], " \t")
+		}
+	}
+	return strings.TrimSpace(strings.Join(lines, "\n"))
 }
 
 // extractRustDocComment extracts Rust documentation comments (/// style).
 func extractRustDocComment(n *sitter.Node, content []byte) *DocComment {
-	comments := collectPrecedingComments(n, content, []string{"line_comment"})
-	if len(comments) == 0 {
-		return nil
-	}
+	comments := collectPreceding(n, []string{"line_comment", "block_comment"}, []string{"attribute_item"})
 
-	// Filter for /// doc comments only
 	var docComments []*sitter.Node
 	for _, c := range comments {
-		text := GetNodeText(c, content)
-		trimmed := strings.TrimSpace(text)
-		if strings.HasPrefix(trimmed, "///") {
+		if isRustOuterDoc(strings.TrimSpace(GetNodeText(c, content))) {
 			docComments = append(docComments, c)
 		}
 	}
@@ -582,39 +654,42 @@ func extractRustDocComment(n *sitter.Node, content []byte) *DocComment {
 
 	var parts []string
 	var raw []string
-	startLine := -1
-	endLine := -1
-
 	for _, c := range docComments {
 		text := GetNodeText(c, content)
 		raw = append(raw, text)
-
-		if startLine == -1 {
-			startLine = int(c.StartPoint().Row) + 1
-		}
-		endLine = int(c.EndPoint().Row) + 1
-
-		// Clean /// prefix
-		cleaned := strings.TrimSpace(text)
-		cleaned = strings.TrimPrefix(cleaned, "///")
-		if len(cleaned) > 0 && cleaned[0] == ' ' {
-			cleaned = cleaned[1:]
-		}
-		parts = append(parts, cleaned)
-	}
-
-	if len(parts) == 0 {
-		return nil
+		parts = append(parts, cleanRustDoc(strings.TrimSpace(text)))
 	}
 
 	return &DocComment{
-		Text:      strings.Join(parts, "\n"),
+		Text:      strings.TrimSpace(strings.Join(parts, "\n")),
 		Raw:       strings.Join(raw, "\n"),
 		Style:     CommentStyleDoxygen,
 		Tags:      nil,
-		StartLine: startLine,
-		EndLine:   endLine,
+		StartLine: int(docComments[0].StartPoint().Row) + 1,
+		EndLine:   int(docComments[len(docComments)-1].EndPoint().Row) + 1,
 	}
+}
+
+// isRustOuterDoc reports whether a comment is an outer doc comment: "///" (not
+// "////") or "/** */" (not "/***" or "/**/"). "//!" and "/*!" are inner docs.
+func isRustOuterDoc(text string) bool {
+	switch {
+	case strings.HasPrefix(text, "////"):
+		return false
+	case strings.HasPrefix(text, "///"):
+		return true
+	case strings.HasPrefix(text, "/***"), text == "/**/":
+		return false
+	default:
+		return strings.HasPrefix(text, "/**")
+	}
+}
+
+func cleanRustDoc(text string) string {
+	if strings.HasPrefix(text, "///") {
+		return strings.TrimPrefix(strings.TrimPrefix(text, "///"), " ")
+	}
+	return cleanGoComment(text)
 }
 
 // extractElixirDocComment extracts Elixir documentation from @doc and @moduledoc attributes.
